@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 .jsagent/
+agy_nodeos.db*
 daemon.log
 pacman-powerguard/state/*
 pacman-powerguard/logs/*
