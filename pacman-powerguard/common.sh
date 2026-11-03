@@ -241,15 +241,6 @@ do_apply() {
             apply_anim 0.35
             doze_restore
             ;;
-        ai)
-            restore_display
-            apply_cpu 0 10000
-            gpu_cap 1010000
-            apply_io 2048
-            apply_vm 3000 300 20 10
-            apply_anim 0.5
-            doze_restore
-            ;;
         stock)
             restore_all
             ;;
@@ -262,7 +253,6 @@ do_apply() {
         battery)     gpu_cap 700000 ;;
         balanced)    gpu_cap 905000 ;;
         performance) gpu_cap 1010000 ;;
-        ai)          gpu_cap 1010000 ;;
     esac
     log "effective applied: $1"
 }

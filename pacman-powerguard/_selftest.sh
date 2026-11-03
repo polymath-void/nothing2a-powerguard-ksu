@@ -57,12 +57,11 @@ eq "dirty_ratio" "25" "cat /proc/sys/vm/dirty_ratio"
 eq "doze_aggressive_pending" "60000" "device_config get device_idle idle_pending_to"
 eq "doze_aggressive_inactive" "600000" "device_config get device_idle inactive_to"
 
-echo "=== STEP4: do_apply ai profile ==="
-do_apply ai 2>&1 | sed 's/^/  /'
-eq "ai_cpu_up" "0" "cat /sys/devices/system/cpu/cpufreq/policy0/sugov_ext/up_rate_limit_us"
-eq "ai_cpu_down" "10000" "cat /sys/devices/system/cpu/cpufreq/policy0/sugov_ext/down_rate_limit_us"
-eq "ai_gpu_cap" "1010000" "cat /sys/module/ged/parameters/gpu_cust_upbound_freq"
-eq "ai_vm_swap" "10" "cat /proc/sys/vm/swappiness"
+echo "=== STEP4: do_apply performance ==="
+do_apply performance 2>&1 | sed 's/^/  /'
+eq "perf_cpu_up" "500" "cat /sys/devices/system/cpu/cpufreq/policy0/sugov_ext/up_rate_limit_us"
+eq "perf_cpu_down" "20000" "cat /sys/devices/system/cpu/cpufreq/policy0/sugov_ext/down_rate_limit_us"
+eq "perf_gpu_cap" "1010000" "cat /sys/module/ged/parameters/gpu_cust_upbound_freq"
 
 echo "=== STEP5: doze_restore round-trip ==="
 doze_restore

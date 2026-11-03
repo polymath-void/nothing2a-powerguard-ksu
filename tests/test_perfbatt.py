@@ -15,10 +15,6 @@ ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 MOD_DIR = os.path.join(ROOT_DIR, "pacman-powerguard")
 SRC_C = os.path.join(MOD_DIR, "src", "pg_ctl.c")
 BIN_PG_CTL = os.path.join(MOD_DIR, "bin", "pg_ctl")
-AI_RUNNER = os.path.join(ROOT_DIR, "scripts", "ai_runner.py")
-
-sys.path.insert(0, os.path.join(ROOT_DIR, "scripts"))
-import ai_runner  # noqa: E402
 
 
 class TestPowerGuardNativeEngine(unittest.TestCase):
@@ -134,38 +130,6 @@ class TestKernelSUModuleScriptsAndInvariants(unittest.TestCase):
         # D-20 guard: thermal hysteresis trip 410 and clear 390 in daemon.sh
         self.assertIn("-ge 410", daemon)
         self.assertIn("-le 390", daemon)
-
-
-class TestHAMAEcoAIRunner(unittest.TestCase):
-    """Verifies scripts/ai_runner.py CLI, command generation, and OPP tables."""
-
-    def test_opp_tiers_and_cpu_caps(self):
-        self.assertEqual(ai_runner.GPU_OPP["eco"], "692000")
-        self.assertEqual(ai_runner.GPU_OPP["balanced"], "905000")
-        self.assertEqual(ai_runner.GPU_OPP["sprint"], "1010000")
-        self.assertEqual(ai_runner.CPU_CAPS["eco"], "1900000")
-
-    def test_dry_run_modes(self):
-        for mode, kv_type in [("eco", "q4_0"), ("balanced", "q8_0"), ("sprint", None)]:
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    AI_RUNNER,
-                    "--mode",
-                    mode,
-                    "--ctx-size",
-                    "4096",
-                    "--dry-run",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(proc.returncode, 0, f"ai_runner dry-run failed for {mode}: {proc.stderr}")
-            self.assertIn("taskset -c 6,7 llama-cli", proc.stdout)
-            self.assertIn("-c 4096", proc.stdout)
-            if kv_type:
-                self.assertIn(f"-ctk {kv_type} -ctv {kv_type}", proc.stdout)
 
 
 if __name__ == "__main__":

@@ -22,8 +22,7 @@ for sh_file in "$MOD_DIR"/*.sh; do
     chmod 0755 "$sh_file"
 done
 
-echo "[3/4] Running Python dry-run & verification gates..."
-python3 "$ROOT_DIR/scripts/ai_runner.py" --dry-run >/dev/null
+echo "[3/4] Running unit tests & regression gates..."
 if [ -d "$ROOT_DIR/tests" ]; then
     python3 -m unittest discover -s "$ROOT_DIR/tests" -v
 fi

@@ -105,40 +105,6 @@ static int snapshot_hw(const char *orig_file) {
     return 0;
 }
 
-static int set_ai_mode(const char *mode) {
-    if (strcmp(mode, "eco") == 0) {
-        // Eco: 1.8-2.0GHz profile, 692MHz GPU (324mW OPP, 50% power reduction), swappiness=10
-        apply_cpu("10000", "1000");
-        apply_gpu("692000");
-        apply_io("2048");
-        safe_write("/proc/sys/vm/swappiness", "10");
-        return 0;
-    } else if (strcmp(mode, "balanced") == 0) {
-        // Balanced: 2.2GHz profile, 905MHz GPU (531mW OPP), swappiness=20
-        apply_cpu("5000", "5000");
-        apply_gpu("905000");
-        apply_io("1024");
-        safe_write("/proc/sys/vm/swappiness", "20");
-        return 0;
-    } else if (strcmp(mode, "sprint") == 0) {
-        // Sprint: 2.8GHz unthrottled, 1010MHz GPU (645mW OPP), swappiness=10
-        apply_cpu("0", "10000");
-        apply_gpu("1010000");
-        apply_io("2048");
-        safe_write("/proc/sys/vm/swappiness", "10");
-        return 0;
-    } else if (strcmp(mode, "off") == 0) {
-        // Off / Revert: stock balanced
-        apply_cpu("5000", "5000");
-        apply_gpu("905000");
-        apply_io("1024");
-        safe_write("/proc/sys/vm/swappiness", "100");
-        return 0;
-    }
-    fprintf(stderr, "Unknown ai mode: %s (options: eco, balanced, sprint, off)\n", mode);
-    return 1;
-}
-
 static int pin_pid(pid_t pid, const char *core_str) {
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
@@ -174,7 +140,6 @@ static void print_usage(const char *prog) {
                     "  apply_io <kb>            Apply read_ahead_kb to /sys/block/sd*\n"
                     "  apply_vm <exp> <wb> <ratio> <swap> Apply VM tunables\n"
                     "  snapshot_hw <file>       Capture initial hardware state\n"
-                    "  ai_mode <eco|balanced|sprint|off> Configure hardware for AI inference\n"
                     "  pin <pid> <cores>        Pin process to specific CPU cores (e.g. 6,7)\n"
                     "  poll_status              Fast probe of battery/temp, usb/online, soc_temp\n"
                     "  metrics                  Detailed single-line telemetry snapshot\n",
@@ -219,9 +184,6 @@ int main(int argc, char **argv) {
     } else if (strcmp(cmd, "snapshot_hw") == 0) {
         if (argc < 3) return 1;
         return snapshot_hw(argv[2]);
-    } else if (strcmp(cmd, "ai_mode") == 0) {
-        if (argc < 3) return 1;
-        return set_ai_mode(argv[2]);
     } else if (strcmp(cmd, "pin") == 0) {
         if (argc < 4) return 1;
         pid_t pid = (pid_t)atoi(argv[2]);

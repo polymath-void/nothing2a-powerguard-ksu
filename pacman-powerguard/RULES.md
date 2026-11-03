@@ -57,19 +57,19 @@ daemon.sh           auto mode: 3s wake check, thermal hysteresis (410/390), 600s
 action.sh           KSU button: battery -> balanced -> performance -> auto -> battery
 uninstall.sh        kills daemon PID -> restore_all -> cleanup
 common.sh           core logic + fallback shell handlers
-profile             persisted selection: battery|balanced|performance|auto|ai
+profile             persisted selection: battery|balanced|performance|auto
 ```
 
 ## Profile Matrix (v1.4)
 
-| Tunable | battery | balanced | performance | ai (HAMA-Eco) | stock (uninstall) |
-|---|---|---|---|---|---|
-| sugov_ext up/down rate (µs) | 20000 / 500 | 5000 / 5000 | 500 / 20000 | 0 / 10000 | 1000 / 1000 (snapshot) |
-| GPU upbound (kHz) | 700000 | 905000 | 1010000 | 1010000 (eco: 692000) | 1010000 |
-| read_ahead_kb | 512 | 1024 | 1024 | 2048 | 1024/1024/512 (snapshot) |
-| dirty expire/writeback | 6000 / 3000 | 3000 / 300 | 2000 / 1000 | 3000 / 300 | 3000 / 300 |
-| dirty_ratio / swappiness | 25 / 100 | 20 / 100 | 30 / 120 | 20 / 10 | 20 / 100 |
-| zRAM | static boot | static boot | static boot | static boot | stock |
-| peak refresh / timeout | 60Hz / 30s | stock / stock | 120.1Hz / 120s | stock / stock | snapshot restore |
-| animation scales | 0.5 | 0.5 | 0.35 | 0.5 | snapshot restore |
-| doze (device_config) | aggressive | restore | restore | restore | restore |
+| Tunable | battery | balanced | performance | stock (uninstall) |
+|---|---|---|---|---|
+| sugov_ext up/down rate (µs) | 20000 / 500 | 5000 / 5000 | 500 / 20000 | 1000 / 1000 (snapshot) |
+| GPU upbound (kHz) | 700000 | 905000 | 1010000 | 1010000 |
+| read_ahead_kb | 512 | 1024 | 1024 | 1024/1024/512 (snapshot) |
+| dirty expire/writeback | 6000 / 3000 | 3000 / 300 | 2000 / 1000 | 3000 / 300 |
+| dirty_ratio / swappiness | 25 / 100 | 20 / 100 | 30 / 120 | 20 / 100 |
+| zRAM | static boot | static boot | static boot | stock |
+| peak refresh / timeout | 60Hz / 30s | stock / stock | 120.1Hz / 120s | snapshot restore |
+| animation scales | 0.5 | 0.5 | 0.35 | snapshot restore |
+| doze (device_config) | aggressive | restore | restore | restore |

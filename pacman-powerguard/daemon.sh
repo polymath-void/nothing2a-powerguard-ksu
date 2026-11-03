@@ -29,12 +29,6 @@ while :; do
         continue
     fi
 
-    # Respect active AI runner session (prevents overriding AI clocks/governor)
-    if [ -f "$MODDIR/state/ai_active" ]; then
-        LAST="ai"
-        continue
-    fi
-
     # Read hardware state
     TEMP=$(cat /sys/class/power_supply/battery/temp 2>/dev/null)   # deci-C: 380=38.0C
     CHG=$(cat /sys/class/power_supply/usb/online 2>/dev/null)
