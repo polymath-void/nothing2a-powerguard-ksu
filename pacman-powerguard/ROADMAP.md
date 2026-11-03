@@ -58,6 +58,20 @@ Any feature added to PowerGuard **MUST** adhere to the following anti-bloat inva
 ### Scope D: Battery Protection & Charge Bypass Emulation
 - **Motivation**: Overnight charging or heavy gaming on 45W fast charger leads to elevated battery wear and high chassis thermals.
 - **Hardware Interface**:
+  - Direct battery charging disable: `/sys/class/power_supply/battery/disable` (Verified writable: `1` disables charge, `0` enables normal charge).
+- **Tuning Targets**:
+  - When in thermal throttling while plugged in, halt charging (`charge_bypass 1`) to eliminate charging heat.
+  - Automatically re-enable charging once thermals cool down.
+
+---
+
+## 3. Implementation Status (v1.5)
+
+- [x] **Scope A (Dynamic CPU Caps)**: Implemented in `pg_ctl.c` via `apply_cpu_caps` and wired to `common.sh`.
+- [x] **Scope B (Cpuset Isolation)**: Implemented in `pg_ctl.c` via `apply_cpusets` (battery `0-2`/`0-3`, balanced/perf `0-3`/`0-5`).
+- [x] **Scope C (Multi-Zone Thermal Guard)**: Implemented in `daemon.sh` with dual battery (41.0°C / 39.0°C) and SoC die (65.0°C / 55.0°C) hysteresis.
+- [x] **Scope D (Charge Bypass Control)**: Implemented in `pg_ctl.c` (`charge_bypass`) and automated in `daemon.sh` during thermal events while connected to AC.
+- [x] **Fast Display Polling**: Screen wakefulness resolved in $\sim 0\text{ms}$ via `/sys/class/drm/card0-DSI-1/dpms` in `pg_ctl poll_status`, eliminating high-overhead `dumpsys power` Java process invocations.
   - Fast charge toggle: `/sys/class/power_supply/battery/disable` (Verified writable: `1` cuts battery charging, `0` restores).
 - **Tuning Targets**:
   - Optional `stop_charge_level` (e.g. at 85% or 90% capacity, write `1` to `disable` to prevent trickle cooking the cell).

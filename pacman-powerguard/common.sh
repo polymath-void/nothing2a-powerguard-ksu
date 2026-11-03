@@ -40,6 +40,10 @@ save_orig_hw() {
         {
             echo "cpu_up=$(cat /sys/devices/system/cpu/cpufreq/policy0/sugov_ext/up_rate_limit_us 2>/dev/null)"
             echo "cpu_down=$(cat /sys/devices/system/cpu/cpufreq/policy0/sugov_ext/down_rate_limit_us 2>/dev/null)"
+            echo "cpu_max_p0=$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null)"
+            echo "cpu_max_p6=$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null)"
+            echo "cpuset_bg=$(cat /dev/cpuset/background/cpus 2>/dev/null)"
+            echo "cpuset_sysbg=$(cat /dev/cpuset/system-background/cpus 2>/dev/null)"
             echo "gpu_up=$(cat /sys/module/ged/parameters/gpu_cust_upbound_freq 2>/dev/null)"
             echo "vm_expire=$(cat /proc/sys/vm/dirty_expire_centisecs 2>/dev/null)"
             echo "vm_writeback=$(cat /proc/sys/vm/dirty_writeback_centisecs 2>/dev/null)"
@@ -92,6 +96,29 @@ apply_cpu() {
         w "/sys/devices/system/cpu/cpufreq/policy$pol/sugov_ext/up_rate_limit_us" "$1"
         w "/sys/devices/system/cpu/cpufreq/policy$pol/sugov_ext/down_rate_limit_us" "$2"
     done
+}
+
+apply_cpu_caps() {
+    if [ -x "$BIN" ]; then
+        "$BIN" apply_cpu_caps "$1" "$2" 2>/dev/null && return 0
+    fi
+    w "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" "$1"
+    w "/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq" "$2"
+}
+
+apply_cpusets() {
+    if [ -x "$BIN" ]; then
+        "$BIN" apply_cpusets "$1" "$2" 2>/dev/null && return 0
+    fi
+    w "/dev/cpuset/background/cpus" "$1"
+    w "/dev/cpuset/system-background/cpus" "$2"
+}
+
+charge_bypass() {
+    if [ -x "$BIN" ]; then
+        "$BIN" charge_bypass "$1" 2>/dev/null && return 0
+    fi
+    w "/sys/class/power_supply/battery/disable" "$1"
 }
 
 apply_io() {
@@ -197,6 +224,11 @@ restore_all() {
     doze_restore
     t=$(orig_val gpu_up);      [ -n "$t" ] && gpu_cap "$t"
     t=$(orig_val cpu_up);      [ -n "$t" ] && apply_cpu "$t" "$(orig_val cpu_down)"
+    t0=$(orig_val cpu_max_p0); t6=$(orig_val cpu_max_p6)
+    [ -n "$t0" ] && [ -n "$t6" ] && apply_cpu_caps "$t0" "$t6"
+    bg=$(orig_val cpuset_bg);  sysbg=$(orig_val cpuset_sysbg)
+    [ -n "$bg" ] && [ -n "$sysbg" ] && apply_cpusets "$bg" "$sysbg"
+    charge_bypass 0
     t=$(orig_val vm_expire);   [ -n "$t" ] && apply_vm "$t" "$(orig_val vm_writeback)" "$(orig_val vm_ratio)" "$(orig_val vm_swap)"
     for d in /sys/block/sd*; do
         n=${d#/sys/block/}
@@ -216,6 +248,8 @@ do_apply() {
             sput global ble_scan_always_enabled 0
             sput global wifi_scan_always_enabled 0
             apply_cpu 20000 500
+            apply_cpu_caps 1400000 1800000
+            apply_cpusets 0-2 0-3
             gpu_cap 700000
             apply_io 512
             apply_vm 6000 3000 25 100
@@ -225,6 +259,8 @@ do_apply() {
         balanced)
             restore_display
             apply_cpu 5000 5000
+            apply_cpu_caps 1800000 2300000
+            apply_cpusets 0-3 0-5
             gpu_cap 905000
             apply_io 1024
             apply_vm 3000 300 20 100
@@ -235,6 +271,8 @@ do_apply() {
             sput system screen_off_timeout 120000
             sput system peak_refresh_rate 120.1
             apply_cpu 500 20000
+            apply_cpu_caps 2000000 2800000
+            apply_cpusets 0-3 0-5
             gpu_cap 1010000
             apply_io 1024
             apply_vm 2000 1000 30 120

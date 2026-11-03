@@ -42,6 +42,28 @@ static void apply_cpu(const char *up, const char *down) {
     safe_write("/sys/devices/system/cpu/cpufreq/policy6/sugov_ext/down_rate_limit_us", down);
 }
 
+static void apply_cpu_caps(const char *p0_max, const char *p6_max) {
+    if (p0_max && *p0_max) {
+        safe_write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", p0_max);
+    }
+    if (p6_max && *p6_max) {
+        safe_write("/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq", p6_max);
+    }
+}
+
+static void apply_cpusets(const char *bg, const char *sysbg) {
+    if (bg && *bg) {
+        safe_write("/dev/cpuset/background/cpus", bg);
+    }
+    if (sysbg && *sysbg) {
+        safe_write("/dev/cpuset/system-background/cpus", sysbg);
+    }
+}
+
+static void apply_charge_bypass(const char *val) {
+    safe_write("/sys/class/power_supply/battery/disable", val);
+}
+
 static void apply_gpu(const char *khz) {
     safe_write("/sys/module/ged/parameters/gpu_cust_upbound_freq", khz);
 }
@@ -86,6 +108,14 @@ static int snapshot_hw(const char *orig_file) {
         fprintf(fp, "vm_ratio=%s\n", buf);
     if (safe_read("/proc/sys/vm/swappiness", buf, sizeof(buf)) == 0)
         fprintf(fp, "vm_swap=%s\n", buf);
+    if (safe_read("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", buf, sizeof(buf)) == 0)
+        fprintf(fp, "cpu_max_p0=%s\n", buf);
+    if (safe_read("/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq", buf, sizeof(buf)) == 0)
+        fprintf(fp, "cpu_max_p6=%s\n", buf);
+    if (safe_read("/dev/cpuset/background/cpus", buf, sizeof(buf)) == 0)
+        fprintf(fp, "cpuset_bg=%s\n", buf);
+    if (safe_read("/dev/cpuset/system-background/cpus", buf, sizeof(buf)) == 0)
+        fprintf(fp, "cpuset_sysbg=%s\n", buf);
 
     DIR *d = opendir("/sys/block");
     if (d) {
@@ -136,12 +166,15 @@ static void print_usage(const char *prog) {
                     "  w <path> <val>           Write value to sysfs/proc node\n"
                     "  r <path>                 Read and print value\n"
                     "  apply_cpu <up> <down>    Apply CPU sugov_ext rate limits\n"
+                    "  apply_cpu_caps <p0> <p6> Apply CPU scaling_max_freq caps (kHz)\n"
+                    "  apply_cpusets <bg> <sys> Apply cpusets for background & sys-bg\n"
+                    "  charge_bypass <0|1>      Control battery charge bypass (disable charging)\n"
                     "  apply_gpu <khz>          Apply GPU cust upbound freq\n"
                     "  apply_io <kb>            Apply read_ahead_kb to /sys/block/sd*\n"
                     "  apply_vm <exp> <wb> <ratio> <swap> Apply VM tunables\n"
                     "  snapshot_hw <file>       Capture initial hardware state\n"
                     "  pin <pid> <cores>        Pin process to specific CPU cores (e.g. 6,7)\n"
-                    "  poll_status              Fast probe of battery/temp, usb/online, soc_temp\n"
+                    "  poll_status              Fast probe of battery/temp, usb/online, soc_temp, drm dpms\n"
                     "  metrics                  Detailed single-line telemetry snapshot\n",
                     prog);
 }
@@ -169,6 +202,18 @@ int main(int argc, char **argv) {
         if (argc < 4) return 1;
         apply_cpu(argv[2], argv[3]);
         return 0;
+    } else if (strcmp(cmd, "apply_cpu_caps") == 0) {
+        if (argc < 4) return 1;
+        apply_cpu_caps(argv[2], argv[3]);
+        return 0;
+    } else if (strcmp(cmd, "apply_cpusets") == 0) {
+        if (argc < 4) return 1;
+        apply_cpusets(argv[2], argv[3]);
+        return 0;
+    } else if (strcmp(cmd, "charge_bypass") == 0) {
+        if (argc < 3) return 1;
+        apply_charge_bypass(argv[2]);
+        return 0;
     } else if (strcmp(cmd, "apply_gpu") == 0) {
         if (argc < 3) return 1;
         apply_gpu(argv[2]);
@@ -189,11 +234,12 @@ int main(int argc, char **argv) {
         pid_t pid = (pid_t)atoi(argv[2]);
         return pin_pid(pid, argv[3]);
     } else if (strcmp(cmd, "poll_status") == 0) {
-        char temp[32] = "0", chg[32] = "0", soc[32] = "0";
+        char temp[32] = "0", chg[32] = "0", soc[32] = "0", disp[32] = "unknown";
         safe_read("/sys/class/power_supply/battery/temp", temp, sizeof(temp));
         safe_read("/sys/class/power_supply/usb/online", chg, sizeof(chg));
         safe_read("/sys/class/thermal/thermal_zone0/temp", soc, sizeof(soc));
-        printf("TEMP=%s CHG=%s SOC=%s\n", temp, chg, soc);
+        safe_read("/sys/class/drm/card0-DSI-1/dpms", disp, sizeof(disp));
+        printf("TEMP=%s CHG=%s SOC=%s DISP=%s\n", temp, chg, soc, disp);
         return 0;
     } else if (strcmp(cmd, "metrics") == 0) {
         char temp[32] = "0", chg[32] = "0", soc[32] = "0", batt[32] = "0", gpu[32] = "0";

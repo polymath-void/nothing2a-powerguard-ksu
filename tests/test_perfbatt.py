@@ -71,6 +71,19 @@ class TestPowerGuardNativeEngine(unittest.TestCase):
         self.assertEqual(p_proc.returncode, 0)
         self.assertIn("TEMP=", p_proc.stdout)
         self.assertIn("CHG=", p_proc.stdout)
+        self.assertIn("SOC=", p_proc.stdout)
+        self.assertIn("DISP=", p_proc.stdout)
+
+    def test_pg_ctl_subcommands_invocation(self):
+        # Verify subcommands execute cleanly
+        for cmd in [
+            [BIN_PG_CTL, "apply_cpu_caps", "1800000", "2300000"],
+            [BIN_PG_CTL, "apply_cpusets", "0-3", "0-5"],
+            [BIN_PG_CTL, "charge_bypass", "0"],
+        ]:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            # May exit 0 or 1 depending on root permissions, but must not crash / abort
+            self.assertIn(proc.returncode, [0, 1])
 
     def test_pg_ctl_pin_self(self):
         proc = subprocess.run(
@@ -129,7 +142,16 @@ class TestKernelSUModuleScriptsAndInvariants(unittest.TestCase):
 
         # D-20 guard: thermal hysteresis trip 410 and clear 390 in daemon.sh
         self.assertIn("-ge 410", daemon)
-        self.assertIn("-le 390", daemon)
+        self.assertIn("-gt 390", daemon)
+
+        # Multi-zone thermal guard: SoC die trip 65000 and clear 55000 in daemon.sh
+        self.assertIn("-ge 65000", daemon)
+        self.assertIn("-gt 55000", daemon)
+
+        # Scope A & B guards: CPU caps & Cpuset isolation in common.sh
+        self.assertIn("apply_cpu_caps", common)
+        self.assertIn("apply_cpusets", common)
+        self.assertIn("charge_bypass", common)
 
 
 if __name__ == "__main__":

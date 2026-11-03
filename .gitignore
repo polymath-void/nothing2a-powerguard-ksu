@@ -1,5 +1,6 @@
 __pycache__/
 *.pyc
+*.zip
 .jsagent/
 agy_nodeos.db*
 daemon.log
