@@ -1,0 +1,6 @@
+id=pacman-powerguard
+name=PowerGuard (Pacman MT6886)
+version=v1.4
+versionCode=140
+author=polymath
+description=Profile-based perf/battery tuner for Nothing Phone 2a: Hybrid C engine, sugov_ext CPU tuning, UFS I/O, aggressive doze, display caps, and zero-swapoff stability. Action button cycles Battery/Balanced/Performance/Auto.
