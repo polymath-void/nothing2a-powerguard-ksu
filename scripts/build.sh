@@ -49,3 +49,9 @@ rm -f "$ZIP_OUT"
         src/pg_ctl.c
 )
 echo "Build & packaging complete: $ZIP_OUT ($(du -h "$ZIP_OUT" | cut -f1))"
+
+TARGET_DOWNLOAD="/storage/emulated/0/Download"
+if [ -d "$TARGET_DOWNLOAD" ] && [ -w "$TARGET_DOWNLOAD" ]; then
+    cp -f "$ZIP_OUT" "$TARGET_DOWNLOAD/"
+    echo "Copied flashable zip to: $TARGET_DOWNLOAD/$(basename "$ZIP_OUT")"
+fi
