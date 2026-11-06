@@ -29,6 +29,9 @@
    compiled C (`pg_ctl daemon`). Screen lock/unlock transitions must ONLY execute sub-40µs kernel sysfs
    writes, completely eliminating ART Java VM (`app_process`) CLI invocations (`settings put`, `device_config put`).
 10. **Syntax & Selftest gate before packaging:** `sh -n` every script, verify `_selftest.sh` exits 0, then zip.
+11. **WriteCache Drift vs Clamp Invariant.** WriteCache must record the read-back value after write. Nodes holding that read-back are kernel OPP clamps and skipped; nodes altered by external services (PowerHAL) are classified as drift and re-asserted.
+12. **Universal Thermal Safety & Startup Reset.** Thermal throttle and charge bypass logic MUST evaluate across all modes (not just auto). `battery/disable` must reset to `0` on daemon boot to avoid stranding charge bypass.
+13. **Persistent State Outside Module Dir.** Original snapshots (`orig.conf`, `doze.orig`) and settings must be stored in `/data/adb/pacman-powerguard/` so module reinstallation/update never wipes the stock baseline.
 
 ## Verified Interface Table (live-probed, root)
 

@@ -1,9 +1,16 @@
 #!/system/bin/sh
-# KSU Manager action button: battery -> balanced -> performance -> auto -> battery
+# KernelSU Action Trigger: PowerGuard Cockpit & Dispatcher
+# Runs the native C interactive cockpit with STDIN timeout and command dispatch.
 
-MODDIR=${0%/*}
+MODDIR="${0%/*}"
+BIN="$MODDIR/bin/pg_ctl"
+
+if [ -x "$BIN" ]; then
+    exec "$BIN" action "$@" "$MODDIR"
+fi
+
+# Shell fallback if native binary is unavailable
 . "$MODDIR/common.sh"
-
 CUR=$(cat "$PROFILE_FILE" 2>/dev/null || echo auto)
 case "$CUR" in
     battery)     NEXT=balanced ;;

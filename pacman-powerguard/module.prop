@@ -1,6 +1,6 @@
 id=pacman-powerguard
 name=PowerGuard (Pacman MT6886)
-version=v2.0
-versionCode=200
+version=v2.1
+versionCode=210
 author=polymath
-description=Zero-latency hybrid perf/battery engine for Nothing Phone 2a: Native C daemon, hardware sysfs bypass, zero Java VM thrashing, instant wake response, and adaptive brightness protection. Action button cycles Battery/Balanced/Performance/Auto.
+description=PowerGuard v2.1 for Nothing Phone 2a (MT6886): Native C daemon, WriteCache kernel safety, 80% battery protection + full-cycle override, KernelSU interactive action trigger, and AOD sleep support.

@@ -140,13 +140,21 @@ class TestKernelSUModuleScriptsAndInvariants(unittest.TestCase):
         self.assertNotRegex(common, r"^\s*swapoff\b")
         self.assertNotRegex(daemon, r"^\s*swapoff\b")
 
-        # D-20 guard: thermal hysteresis trip 410 and clear 390 in daemon.sh
-        self.assertIn("-ge 410", daemon)
-        self.assertIn("-gt 390", daemon)
+        # D-20 & Multi-zone thermal guard: Native C engine implements dual-zone hysteresis
+        with open(SRC_C, "r", encoding="utf-8") as f:
+            src_c = f.read()
+        self.assertIn("430", src_c)       # 43.0C battery trip
+        self.assertIn("395", src_c)       # 39.5C battery clear
+        self.assertIn("70000", src_c)     # 70.0C SoC trip
+        self.assertIn("56000", src_c)     # 56.0C SoC clear
+        self.assertIn("apply_charge_bypass", src_c)
 
-        # Multi-zone thermal guard: SoC die trip 65000 and clear 55000 in daemon.sh
-        self.assertIn("-ge 65000", daemon)
-        self.assertIn("-gt 55000", daemon)
+        # D-22 guard: daemon.sh must hand off to native C binary
+        self.assertIn('exec "$BIN" daemon', daemon)
+
+        # D-25 & D-26 guards: WriteCache readback tracking + persistent state
+        self.assertIn("readback", src_c)
+        self.assertIn("/data/adb/pacman-powerguard", src_c)
 
         # Scope A & B guards: CPU caps & Cpuset isolation in common.sh
         self.assertIn("apply_cpu_caps", common)

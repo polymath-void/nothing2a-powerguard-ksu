@@ -1,11 +1,12 @@
 #!/system/bin/sh
-# PowerGuard install script (v2.0)
+# PowerGuard install script (v2.1)
 
-ui_print "- PowerGuard v2.0 for Pacman (MT6886 / Dimensity 7200 Pro)"
+ui_print "- PowerGuard v2.1 for Pacman (MT6886 / Dimensity 7200 Pro)"
 ui_print "- Zero-Latency Hybrid Engine: Pure Native C Daemon (zero Java VM spawns)"
-ui_print "- Protection: Zero auto-brightness clobbering, instant screen wake response"
-ui_print "- Safety: No dynamic swapoff, separated boot snapshots, multi-zone thermal hysteresis"
-ui_print "- Default: AUTO mode (charging->perf, screen off->sleep, awake->balanced)"
+ui_print "- New: 80% Smart Battery Protection + One-Shot 100% Charge Override"
+ui_print "- New: KernelSU Interactive Cockpit Action Trigger + Full AOD Support"
+ui_print "- Protection: Zero auto-brightness clobbering, persistent stock snapshots"
+ui_print "- Default: AUTO mode (charging->perf, screen off/AOD->sleep, awake->balanced)"
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 for f in common.sh service.sh post-fs-data.sh action.sh uninstall.sh daemon.sh _selftest.sh; do
@@ -15,5 +16,6 @@ if [ -f "$MODPATH/bin/pg_ctl" ]; then
     set_perm "$MODPATH/bin/pg_ctl" 0 0 0755
 fi
 
-[ -f "$MODPATH/profile" ] || echo auto > "$MODPATH/profile"
-mkdir -p "$MODPATH/state" "$MODPATH/logs" "$MODPATH/bin"
+mkdir -p /data/adb/pacman-powerguard "$MODPATH/state" "$MODPATH/logs" "$MODPATH/bin"
+[ -f "/data/adb/pacman-powerguard/profile" ] || echo auto > "/data/adb/pacman-powerguard/profile"
+[ -f "/data/adb/pacman-powerguard/charge.conf" ] || echo "on 80 75" > "/data/adb/pacman-powerguard/charge.conf"

@@ -5,13 +5,14 @@
 
 MODDIR="${MODDIR:-${0%/*}}"
 STATE_DIR="$MODDIR/state"
-PROFILE_FILE="$STATE_DIR/profile"
-ORIG_FILE="$STATE_DIR/orig.conf"
-DOZE_ORIG="$STATE_DIR/doze.orig"
+PERSIST_DIR="/data/adb/pacman-powerguard"
+PROFILE_FILE="$PERSIST_DIR/profile"
+ORIG_FILE="$PERSIST_DIR/orig.conf"
+DOZE_ORIG="$PERSIST_DIR/doze.orig"
 LOG_FILE="/data/adb/ksu-perfbatt.log"
 BIN="$MODDIR/bin/pg_ctl"
 
-mkdir -p "$STATE_DIR" "$MODDIR/logs" 2>/dev/null
+mkdir -p "$PERSIST_DIR" "$STATE_DIR" "$MODDIR/logs" 2>/dev/null
 
 log() {
     echo "[$(date '+%F %T')] $*" >> "$LOG_FILE" 2>/dev/null
@@ -116,7 +117,7 @@ DOZE_KEYS="light_after_inactive_to light_pre_idle_to light_idle_to light_idle_fa
 
 # Snapshot Stage 1: Hardware sysfs & procfs ONLY (safe during post-fs-data)
 save_orig_hw() {
-    [ -f "$STATE_DIR/.hw_saved" ] && return 0
+    [ -f "$PERSIST_DIR/.hw_saved" ] && return 0
     if [ -x "$BIN" ]; then
         "$BIN" snapshot_hw "$ORIG_FILE" 2>/dev/null
     else
@@ -140,13 +141,13 @@ save_orig_hw() {
             } >> "$ORIG_FILE"
         fi
     fi
-    touch "$STATE_DIR/.hw_saved"
+    touch "$PERSIST_DIR/.hw_saved"
     log "snapshot_hw saved -> $ORIG_FILE"
 }
 
 # Snapshot Stage 2: Android Settings & DeviceConfig (safe ONLY after sys.boot_completed=1)
 save_orig_settings() {
-    [ -f "$STATE_DIR/.settings_saved" ] && return 0
+    [ -f "$PERSIST_DIR/.settings_saved" ] && return 0
     local to
     to=$(sget system screen_off_timeout)
     [ -z "$to" ] || [ "$to" = "null" ] && return 1
@@ -170,7 +171,7 @@ save_orig_settings() {
             echo "$k=$v" >> "$DOZE_ORIG"
         done
     fi
-    touch "$STATE_DIR/.settings_saved"
+    touch "$PERSIST_DIR/.settings_saved"
     log "snapshot_settings saved -> $ORIG_FILE + $DOZE_ORIG"
 }
 
@@ -227,8 +228,8 @@ doze_restore() {
     fi
 }
 
-# Full restore to pre-module stock state (used by 'stock' profile and uninstall.sh)
-restore_all() {
+# Android settings + doze restore (needs system_server; safe ONLY after sys.boot_completed=1)
+restore_settings() {
     rm -f "$STATE_DIR"/.cache_* 2>/dev/null
     restore_display
     local v
@@ -238,8 +239,13 @@ restore_all() {
     v=$(orig_val trans_anim); [ -n "$v" ] && sput global transition_animation_scale "$v"
     v=$(orig_val dur_anim);   [ -n "$v" ] && sput global animator_duration_scale    "$v"
     doze_restore
+}
 
-    local up dn g ex wb ra sw p0 p6 bg sysbg
+# Full restore to pre-module stock state (used by 'stock' profile)
+restore_all() {
+    restore_settings
+
+    local v up dn g ex wb ra sw p0 p6 bg sysbg
     up=$(orig_val cpu_up);        [ -z "$up" ] && up=1000
     dn=$(orig_val cpu_down);      [ -z "$dn" ] && dn=1000
     g=$(orig_val gpu_up);         [ -z "$g"  ] && g=1010000

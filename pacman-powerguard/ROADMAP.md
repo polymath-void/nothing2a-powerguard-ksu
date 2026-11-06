@@ -27,14 +27,14 @@ Any feature added to PowerGuard **MUST** adhere to the following binding invaria
 - [x] **Snapshot Deduplication & Restoration Gate**: `save_orig_hw` guarded against duplicate appends; factory stock baseline (2.0 GHz Little / 2.8 GHz Big) locked against profile degradation.
 - [x] **Hybrid Performance Active Mode**: Screen-on balanced profile preserves 100% full CPU clock ceiling (2.0 GHz Cortex-A510 + 2.8 GHz Cortex-A715), 1ms governor surge (`up_rate_limit_us=1000`), and Little-core isolation (`cpusets 0-2 / 0-3`) for stutter-free UI.
 - [x] **Polymath-AI -root Runner Integration**: Native support for `-root` / `--root` hardware executor in `polymath-ai`.
+- [x] **Scope A: Smart Battery Protection Ceiling (v2.1 Milestone)**: User-configurable charge limit (default 80% stop / 75% resume) using `/sys/class/power_supply/battery/disable` with one-shot 100% full-charge override.
+- [x] **KernelSU Interactive Action Cockpit (v2.1 Milestone)**: Dynamic description telemetry in KSU module manager + interactive action trigger menu with non-blocking 3.5s STDIN polling.
+- [x] **Always-On Display (AOD) Sleep Integration (v2.1 Milestone)**: Sub-50ns property read via `debug.tracing.screen_state` distinguishing interactive `STATE_ON` (2) from `STATE_DOZE` (3) / `STATE_DOZE_SUSPEND` (4).
+- [x] **Persistent State Outside Module Dir (v2.1 Milestone)**: Baselines and snapshots stored in `/data/adb/pacman-powerguard/` so updates/reinstalls never wipe stock baselines.
 
 ---
 
-## 3. Future Scopes & Candidates for v2.1+
-
-### Scope A: Smart Charging Battery Health Ceiling
-- **Concept**: User-configurable charging limit (e.g. 80% or 85%) during overnight AC connection using `/sys/class/power_supply/battery/disable`.
-- **Target**: Prevents high-voltage trickle degradation without requiring third-party root apps.
+## 3. Future Scopes & Candidates for v2.2+
 
 ### Scope B: Per-App Performance Context Binding
 - **Concept**: Dynamic top-app detection via `/dev/cpuset/top-app/tasks` or cgroup v2 monitoring to surge GPU/CPU OPP only when recognized high-load applications (camera, games, LLM runner) are focused.
@@ -44,4 +44,4 @@ Any feature added to PowerGuard **MUST** adhere to the following binding invaria
 ## 4. Verification Protocol
 1. Every release must pass `clang -O3 -fPIE -pie -s` with 0 warnings.
 2. Verified with live hardware telemetry via `pg_ctl metrics`.
-3. Synchronized and flash-ready in `/storage/emulated/0/Download/pacman-powerguard-v2.0.zip`.
+3. Synchronized and flash-ready in `/storage/emulated/0/Download/pacman-powerguard-v2.1.zip`.
