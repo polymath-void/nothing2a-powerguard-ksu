@@ -14,7 +14,7 @@
 #include <sys/system_properties.h>
 #include <errno.h>
 
-#define PG_VERSION   "v2.2"
+#define PG_VERSION   "v2.3"
 #define DEFAULT_MOD  "/data/adb/modules/pacman-powerguard"
 /* Persistent state lives OUTSIDE the module dir so KSU reinstall/update cannot wipe it (D-27). */
 #define PERSIST_DIR  "/data/adb/pacman-powerguard"
@@ -192,8 +192,12 @@ static void apply_vm(const char *exp, const char *wb, const char *ratio, const c
 
 typedef struct {
     const char *name;
+    int throttling;             /* 1 = this profile owns the contested nodes (sugov + cpusets).
+                                   Those nodes are held by the kernel/vendor while AWAKE and
+                                   only hold while asleep (PLAN_v2.2 M5/M7/M15), so writing
+                                   them is scoped to the throttling profiles. */
     const char *up, *down;      /* sugov_ext rate limits (us) */
-    const char *p0, *p6;        /* scaling_max_freq (kHz) */
+    const char *p0, *p6;        /* scaling_max_freq (kHz); 2000000/2800000 == cpuinfo_max == "release" */
     const char *bg, *sysbg;     /* cpusets */
     const char *gpu;            /* GED upbound (kHz) */
     const char *ra;             /* read_ahead_kb */
@@ -201,14 +205,14 @@ typedef struct {
 } Profile;
 
 static const Profile PROFILES[] = {
-    /* Deep screen-off sleep: clamp background bursts, batch writebacks */
-    { "sleep",       "25000", "500",   "1200000", "1400000", "0-1", "0-2", "692000",  "256",  "6000", "3000", "25", "100" },
-    /* Manual battery saver / thermal fallback: moderate caps */
-    { "battery",     "20000", "500",   "1400000", "1800000", "0-1", "0-2", "700000",  "512",  "6000", "3000", "25", "100" },
-    /* Screen-on hybrid: full headroom, 1ms surge, background shielded to little cores */
-    { "balanced",    "1000",  "4000",  "2000000", "2800000", "0-2", "0-3", "905000",  "1024", "3000", "1500", "20", "100" },
-    /* Charging / manual boost */
-    { "performance", "500",   "20000", "2000000", "2800000", "0-3", "0-5", "1010000", "1024", "2000", "1000", "30", "100" },
+    /* Deep screen-off sleep: clamp background bursts, batch writebacks (contested nodes HOLD here) */
+    { "sleep",        1, "25000", "500",   "1200000", "1400000", "0-1", "0-2", "692000",  "256",  "6000", "3000", "25", "100" },
+    /* Manual battery saver / thermal fallback (contested nodes HOLD here too) */
+    { "battery",      1, "20000", "500",   "1400000", "1800000", "0-1", "0-2", "700000",  "512",  "6000", "3000", "25", "100" },
+    /* Screen-on hybrid: caps released to hardware max, contested nodes NOT managed */
+    { "balanced",     0, "1000",  "4000",  "2000000", "2800000", "0-2", "0-3", "905000",  "1024", "3000", "1500", "20", "100" },
+    /* Charging / manual boost: same rule as balanced */
+    { "performance",  0, "500",   "20000", "2000000", "2800000", "0-3", "0-5", "1010000", "1024", "2000", "1000", "30", "100" },
 };
 
 static const Profile *find_profile(const char *name) {
@@ -219,6 +223,15 @@ static const Profile *find_profile(const char *name) {
     return NULL;
 }
 
+/* Does this profile own the contested (vendor/system_server-managed) nodes? */
+static int profile_throttling(const char *name) {
+    const Profile *p = find_profile(name);
+    if (p) return p->throttling;
+    /* "auto" resolves to whatever the daemon currently runs; assume throttling only for
+     * the explicit throttling profiles so the drift report never claims ownership blindly. */
+    return 0;
+}
+
 typedef struct { char path[128]; char val[32]; } Node;
 #define MAX_NODES 32
 
@@ -226,14 +239,19 @@ static int build_nodes(const Profile *p, Node *n, int fast_only) {
     int c = 0;
 #define ADD(P, V) do { if (c < MAX_NODES) { copy_str(n[c].path, sizeof(n[c].path), (P)); \
                        copy_str(n[c].val, sizeof(n[c].val), (V)); c++; } } while (0)
-    ADD(CPUF "/policy0/sugov_ext/up_rate_limit_us", p->up);
-    ADD(CPUF "/policy0/sugov_ext/down_rate_limit_us", p->down);
-    ADD(CPUF "/policy6/sugov_ext/up_rate_limit_us", p->up);
-    ADD(CPUF "/policy6/sugov_ext/down_rate_limit_us", p->down);
+    /* Contested nodes: only the throttling profiles own them (M15). */
+    if (p->throttling) {
+        ADD(CPUF "/policy0/sugov_ext/up_rate_limit_us", p->up);
+        ADD(CPUF "/policy0/sugov_ext/down_rate_limit_us", p->down);
+        ADD(CPUF "/policy6/sugov_ext/up_rate_limit_us", p->up);
+        ADD(CPUF "/policy6/sugov_ext/down_rate_limit_us", p->down);
+    }
     ADD(CPUF "/policy0/scaling_max_freq", p->p0);
     ADD(CPUF "/policy6/scaling_max_freq", p->p6);
-    ADD("/dev/cpuset/background/cpus", p->bg);
-    ADD("/dev/cpuset/system-background/cpus", p->sysbg);
+    if (p->throttling) {
+        ADD("/dev/cpuset/background/cpus", p->bg);
+        ADD("/dev/cpuset/system-background/cpus", p->sysbg);
+    }
     ADD(GPU_UB, p->gpu);
     if (!fast_only) {
         DIR *d = opendir("/sys/block");
@@ -264,6 +282,60 @@ static int count_nodes(const char *mode, int fast_only) {
     return build_nodes(p, n, fast_only);
 }
 
+/* ---------- contested-node release (state-scoped control, D1/M15) ---------- */
+
+/* Look up a key in the persisted baseline; returns `def` when absent. */
+static void orig_lookup(const char *key, const char *def, char *out, size_t n) {
+    copy_str(out, n, def);
+    FILE *f = fopen(PERSIST_DIR "/orig.conf", "r");
+    if (!f) return;
+    char line[160];
+    size_t kl = strlen(key);
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, key, kl) == 0 && line[kl] == '=') {
+            char *v = line + kl + 1;
+            for (char *q = v; *q; q++) if (*q == '\n' || *q == '\r') { *q = '\0'; break; }
+            if (*v) copy_str(out, n, v);
+            break;
+        }
+    }
+    fclose(f);
+}
+
+/*
+ * Release the contested nodes once when leaving a throttling profile.
+ * Values come from the persisted baseline (real platform values), never hardcoded,
+ * so an OTA that changes the vendor defaults is followed automatically.
+ * Returns the number of nodes that landed.
+ */
+static int release_contested(void) {
+    char up[32], dn[32], bg[32], sbg[32];
+    orig_lookup("cpu_up",       "1000", up,  sizeof(up));
+    orig_lookup("cpu_down",     "1000", dn,  sizeof(dn));
+    orig_lookup("cpuset_bg",    "0-3",  bg,  sizeof(bg));
+    orig_lookup("cpuset_sysbg", "0-3",  sbg, sizeof(sbg));
+
+    /* A poisoned baseline must not be re-applied as if it were stock (D-32). */
+    if (!strcmp(up, "25000") || !strcmp(up, "20000") || !strcmp(up, "500")) copy_str(up, sizeof(up), "1000");
+    if (!strcmp(dn, "500") || !strcmp(dn, "20000") || !strcmp(dn, "4000"))  copy_str(dn, sizeof(dn), "1000");
+    if (!strcmp(bg, "0-1") || !strcmp(bg, "0-2"))                           copy_str(bg, sizeof(bg), "0-3");
+    if (!strcmp(sbg, "0-2") || !strcmp(sbg, "0-1"))                         copy_str(sbg, sizeof(sbg), "0-3");
+
+    struct { const char *path; const char *val; } R[] = {
+        { CPUF "/policy0/sugov_ext/up_rate_limit_us",   up  },
+        { CPUF "/policy0/sugov_ext/down_rate_limit_us", dn  },
+        { CPUF "/policy6/sugov_ext/up_rate_limit_us",   up  },
+        { CPUF "/policy6/sugov_ext/down_rate_limit_us", dn  },
+        { "/dev/cpuset/background/cpus",                bg  },
+        { "/dev/cpuset/system-background/cpus",         sbg },
+    };
+    int ok = 0;
+    for (size_t i = 0; i < sizeof(R) / sizeof(R[0]); i++) {
+        if (write_if_diff(R[i].path, R[i].val) != 1) ok++;
+    }
+    return ok;
+}
+
 /*
  * Single-pass hardware profile application.
  * Zero Java VM spawns, zero shell forks, fully cached and kernel-safe.
@@ -287,7 +359,68 @@ static int apply_hw_profile(const char *mode, int fast_only, int *applied) {
     return 0;
 }
 
-/* Prints want vs live for every node of a profile. Returns number of differing nodes. */
+/* Explicit charge policy states (T3.6). Invariant: battery/disable==1 iff state is
+ * HOLD or THERMAL_BYPASS. */
+typedef enum { ST_IDLE = 0, ST_HOLD, ST_FULL_OVERRIDE, ST_THERMAL_BYPASS } ChargeState;
+
+static const char *charge_state_name(ChargeState s) {
+    switch (s) {
+        case ST_HOLD:           return "HOLD";
+        case ST_FULL_OVERRIDE:  return "FULL_OVERRIDE";
+        case ST_THERMAL_BYPASS: return "THERMAL_BYPASS";
+        default:                return "IDLE";
+    }
+}
+
+/* ---- pure decision helpers (unit-tested by tests/test_charge_machine.c) ---- */
+
+typedef struct {
+    int cc_on;              /* charge limit enabled */
+    int limit;              /* stop charging at this % */
+    int resume;             /* allow charging again at/below this % */
+    int cap;                /* battery capacity % */
+    int chg;                /* usb/online */
+    int thermal;            /* thermal guard tripped */
+    int full_override;      /* charge_full flag present */
+    int status_full;        /* battery/status == "Full" */
+    ChargeState prev;
+} ChargeInput;
+
+/* Returns the reason an active one-shot override must end, or NULL to keep it.
+ * age_s < 0 means the file timestamp is unknown. */
+static const char *override_expiry_reason(int cap, int status_full, long age_s,
+                                          int chg, int resume, int unplugged_ticks) {
+    if (cap >= 99)                              return "cap>=99";
+    if (status_full)                            return "status=Full";
+    if (age_s > (long)6 * 3600)                 return "expired 6h";
+    if (chg == 0 && unplugged_ticks >= 3)       return "unplugged (override abandoned)";
+    if (chg == 0 && cap <= resume)              return "discharged to resume";
+    return NULL;
+}
+
+/* The whole charge policy in one pure function: no filesystem, no globals. */
+static ChargeState charge_decide(const ChargeInput *in) {
+    if (in->thermal && in->chg == 1) return ST_THERMAL_BYPASS;
+    if (in->full_override)           return ST_FULL_OVERRIDE;
+    int hold = 0;
+    if (in->cc_on && in->chg == 1) {
+        if (in->cap >= in->limit) hold = 1;
+        else if (in->prev == ST_HOLD && in->cap > in->resume) hold = 1;
+    }
+    return hold ? ST_HOLD : ST_IDLE;
+}
+
+/* Cap-honored assertion: a frequency cap clamped *lower* by the kernel is still enforced. */
+static int node_ok(const char *path, const char *want, const char *live) {
+    if (!live || !*live) return 0;
+    if (strstr(path, "scaling_max_freq") != NULL) return atoi(live) <= atoi(want);
+    return strcmp(live, want) == 0;
+}
+
+/* Prints want vs live for every node of a profile. Returns number of differing nodes.
+ * Cap-aware: for scaling_max_freq the assertion is "cap honored" (live <= want), because the
+ * kernel OPP clamp legitimately lowers it (M6). Contested nodes are only listed for the
+ * throttling profiles; elsewhere they are reported as IDLE rather than as failures. */
 static int drift_report(const char *eff) {
     if (!eff || strcmp(eff, "auto") == 0) eff = "balanced";
     const Profile *p = find_profile(eff);
@@ -297,16 +430,22 @@ static int drift_report(const char *eff) {
     }
     Node n[MAX_NODES];
     int c = build_nodes(p, n, 0), diffs = 0;
-    printf("drift report (profile=%s):\n", p->name);
+    printf("drift report (profile=%s%s):\n", p->name, p->throttling ? ", throttling" : ", caps-only");
     for (int i = 0; i < c; i++) {
         char live[64] = "(unreadable)";
-        int ok = (safe_read(n[i].path, live, sizeof(live)) == 0 && strcmp(live, n[i].val) == 0);
+        int have = (safe_read(n[i].path, live, sizeof(live)) == 0);
+        int is_cap = (strstr(n[i].path, "scaling_max_freq") != NULL);
+        int ok = have && node_ok(n[i].path, n[i].val, live);
+        const char *tag = ok ? (is_cap ? "OK(cap)" : "OK") : "DIFF";
         if (!ok) diffs++;
         const char *shortp = strrchr(n[i].path, '/');
         const char *parent = n[i].path;
-        /* show "<parent>/<leaf>" to keep lines short on a phone screen */
         for (const char *s = n[i].path; s < shortp; s++) if (*s == '/') parent = s + 1;
-        printf("  %-4s %-36s want=%-8s live=%s\n", ok ? "OK" : "DIFF", parent, n[i].val, live);
+        printf("  %-7s %-36s want=%-8s live=%s\n", tag, parent, n[i].val, live);
+    }
+    if (!p->throttling) {
+        printf("  IDLE    sugov_ext/* + /dev/cpuset/*          not managed in '%s'"
+               " (vendor perf HAL / system_server own them while awake)\n", p->name);
     }
     printf("drift: %d/%d differ", diffs, c);
     if (diffs) printf(" (owners: scaling_max_freq=kernel OPP clamp, sugov/perf HAL, cpuset=system_server)");
@@ -742,6 +881,8 @@ static void on_stop_signal(int sig) {
     g_stop = 1;         /* handler is async-signal-safe: flag only, no stdio */
 }
 
+
+
 /*
  * Native C Zero-Overhead Hybrid Daemon.
  * - Zero shell forks, zero Java VM (settings/device_config) spawns on wake/sleep.
@@ -793,6 +934,8 @@ static int run_daemon(const char *moddir) {
     char last_key[128] = "";
     int thermal_throttled = 0, thermal_bypass = 0, limit_hold = 0, unplug_ticks = 0;
     int bypass_fail = 0;
+    ChargeState previous_state = ST_IDLE;
+    int last_throttling = -1;           /* -1 = unknown (first pass) */
     unsigned int tick = 0;
 
     daemon_log("pg_ctl " PG_VERSION " native C hybrid daemon started (zero-fork, zero-JVM mode)");
@@ -840,7 +983,6 @@ static int run_daemon(const char *moddir) {
             int soc_cool = (soc <= 0 || soc <= 56000);
             if (batt_cool && soc_cool) {
                 thermal_throttled = 0;
-                thermal_bypass = 0;
                 snprintf(logmsg, sizeof(logmsg), "thermal: cleared (batt=%d soc=%d)", temp, soc);
                 daemon_log(logmsg);
             }
@@ -850,50 +992,64 @@ static int run_daemon(const char *moddir) {
             daemon_log(logmsg);
         }
         /* Engage on trip, or if the charger is plugged in while already hot. */
-        if (thermal_throttled && chg == 1 && !thermal_bypass) {
-            thermal_bypass = 1;
-            daemon_log("thermal: charge bypass engaged");
-        }
-
-        /* Charge limit with one-shot full-charge override */
+        /* ---- Charge state machine (T3.6/T3.7) -------------------------------------------------
+         * States: IDLE | HOLD | FULL_OVERRIDE | THERMAL_BYPASS
+         * Invariant (asserted after every verified write):
+         *     battery/disable == 1  <=>  state in {HOLD, THERMAL_BYPASS}
+         */
         ChargeCfg cc;
         read_charge_cfg(&cc);
+        char batt_status[32] = "";
+        safe_read(PSY "/battery/status", batt_status, sizeof(batt_status));
+        int status_full = (strcmp(batt_status, "Full") == 0);
+
+        /* One-shot full-charge override lifecycle + expiry (T3.7). */
         int full = (access(CHARGE_FULL, F_OK) == 0);
         if (full) {
+            struct stat sb;
+            long age = -1;
+            if (stat(CHARGE_FULL, &sb) == 0) age = (long)time(NULL) - (long)sb.st_mtime;
             if (chg == 1) unplug_ticks = 0;
-            else if (!thermal_bypass) unplug_ticks++;
-            if (cap >= 100 || unplug_ticks >= 3) {
+            else if (unplug_ticks < 1000) unplug_ticks++;
+            const char *why = override_expiry_reason(cap, status_full, age, chg, cc.resume, unplug_ticks);
+            if (why) {
                 unlink(CHARGE_FULL);
                 full = 0;
-                unplug_ticks = 0;
-                snprintf(logmsg, sizeof(logmsg), "charge: full-charge override ended (cap=%d chg=%d)", cap, chg);
+                snprintf(logmsg, sizeof(logmsg),
+                         "charge: full-charge override ended (%s, cap=%d status=%s)", why, cap, batt_status);
                 daemon_log(logmsg);
+                unplug_ticks = 0;
             }
         } else {
             unplug_ticks = 0;
         }
-        if (!cc.on || full) {
-            if (limit_hold) {
-                limit_hold = 0;
-                daemon_log(full ? "charge: limit released (full-charge override)" : "charge: limit released (disabled)");
-            }
-        } else if (!limit_hold && chg == 1 && cap >= cc.limit) {
-            limit_hold = 1;
-            snprintf(logmsg, sizeof(logmsg), "charge: limit hold at %d%% (resume <= %d%%)", cap, cc.resume);
+
+        ChargeInput cin = {
+            .cc_on = cc.on, .limit = cc.limit, .resume = cc.resume,
+            .cap = cap, .chg = chg, .thermal = thermal_throttled,
+            .full_override = full, .status_full = status_full, .prev = previous_state,
+        };
+        ChargeState state = charge_decide(&cin);
+
+        if (state != previous_state) {
+            snprintf(logmsg, sizeof(logmsg),
+                     "charge: %s -> %s (cap=%d chg=%d status=%s limit=%s %d/%d)",
+                     charge_state_name(previous_state), charge_state_name(state),
+                     cap, chg, batt_status[0] ? batt_status : "?", cc.on ? "on" : "off",
+                     cc.limit, cc.resume);
             daemon_log(logmsg);
-        } else if (limit_hold && cap <= cc.resume) {
-            limit_hold = 0;
-            snprintf(logmsg, sizeof(logmsg), "charge: resumed at %d%%", cap);
-            daemon_log(logmsg);
+            previous_state = state;
         }
-        /* Invariant: battery/disable == 1  <=>  state in {HOLD, THERMAL_BYPASS}.
-         * The write is verified by readback; an unverified write is logged once (D-38). */
-        int want_bypass = (thermal_bypass || limit_hold);
+        limit_hold = (state == ST_HOLD);
+        thermal_bypass = (state == ST_THERMAL_BYPASS);
+
+        int want_bypass = (state == ST_HOLD || state == ST_THERMAL_BYPASS);
         if (apply_charge_bypass(want_bypass ? "1" : "0") != 0) {
             if (!bypass_fail) {
                 bypass_fail = 1;
                 snprintf(logmsg, sizeof(logmsg),
-                         "charge: WARN bypass not verified (want=%d) — invariant broken", want_bypass);
+                         "charge: WARN bypass not verified (state=%s want=%d) — invariant broken",
+                         charge_state_name(state), want_bypass);
                 daemon_log(logmsg);
             }
         } else if (bypass_fail) {
@@ -904,7 +1060,7 @@ static int run_daemon(const char *moddir) {
         const char *eff = mode;
         if (!is_auto) {
             last_eff[0] = '\0';
-            if (tick % 300 == 0) apply_hw_profile(mode, 1, NULL);  /* heal manual profile drift too */
+            if (tick % 300 == 0) apply_hw_profile(mode, 1, NULL);  /* heal caps/gpu only; contested nodes are not in a caps-only profile */
         } else {
             if (thermal_throttled)  eff = "battery";
             else if (!awake)        eff = "sleep";
@@ -919,10 +1075,20 @@ static int run_daemon(const char *moddir) {
                 daemon_log(logmsg);
                 copy_str(last_eff, sizeof(last_eff), eff);
             } else if (tick % 300 == 0) {
-                /* Drift safety check every ~10 minutes (300 ticks * 2s) */
+                /* Heal caps/GPU every ~10 min. Contested nodes are NOT re-asserted while awake. */
                 apply_hw_profile(eff, 1, NULL);
             }
         }
+
+        /* State-scoped control (D1/M15): on leaving a throttling profile, release the contested
+         * nodes once, using the values captured in the baseline. No re-assertion afterwards. */
+        int throttling = (strcmp(eff, "sleep") == 0 || strcmp(eff, "battery") == 0);
+        if (last_throttling == 1 && !throttling) {
+            int rel = release_contested();
+            snprintf(logmsg, sizeof(logmsg), "control: released contested nodes on exit from throttling (%d/6)", rel);
+            daemon_log(logmsg);
+        }
+        last_throttling = throttling;
 
         /* Publish state: only on change, plus a periodic refresh of battery/temp numbers. */
         char key[128];
@@ -999,6 +1165,9 @@ static int cmd_status(const char *moddir) {
     printf("PowerGuard %s\n", PG_VERSION);
     int awake = is_screen_awake();
     printf("mode=%s effective=%s screen=%s src=%s\n", mode, eff, awake ? "on" : "off", g_screen_src);
+    printf("control=%s\n", profile_throttling(eff)
+           ? "throttling (owns sugov+cpuset: they hold in this state)"
+           : "caps-only (sugov+cpuset owned by vendor perf HAL / system_server)");
     printf("battery=%d%% temp=%d.%dC soc=%d.%dC charger=%d bypass(disable)=%d\n",
            read_int(PSY "/battery/capacity", -1), temp / 10, abs(temp % 10),
            soc / 1000, abs((soc % 1000) / 100), read_int(PSY "/usb/online", 0), read_int(BYPASS, -1));
@@ -1027,6 +1196,7 @@ static void print_usage(const char *prog) {
                     "  apply_cpu_caps <p0> <p6> Apply CPU scaling_max_freq caps (kHz)\n"
                     "  apply_cpusets <bg> <sys> Apply cpusets for background & sys-bg\n"
                     "  charge_bypass <0|1>      Control battery charge bypass (disable charging)\n"
+                    "  release                  Release sugov+cpuset to baseline (recovery)\n"
                     "  apply_gpu <khz>          Apply GPU cust upbound freq\n"
                     "  apply_io <kb>            Apply read_ahead_kb to /sys/block/sd*\n"
                     "  apply_vm <exp> <wb> <ratio> <swap> Apply VM tunables\n"
@@ -1038,6 +1208,7 @@ static void print_usage(const char *prog) {
                     prog);
 }
 
+#ifndef PG_NO_MAIN
 int main(int argc, char **argv) {
     if (argc < 2) {
         print_usage(argv[0]);
@@ -1092,6 +1263,10 @@ int main(int argc, char **argv) {
         if (argc < 4) return 1;
         apply_cpusets(argv[2], argv[3]);
         return 0;
+    } else if (strcmp(cmd, "release") == 0) {
+        int rel = release_contested();
+        printf("release: contested nodes restored (%d/6)\n", rel);
+        return rel == 6 ? 0 : 1;
     } else if (strcmp(cmd, "charge_bypass") == 0) {
         if (argc < 3) return 1;
         return apply_charge_bypass(argv[2]);
@@ -1143,3 +1318,4 @@ int main(int argc, char **argv) {
     print_usage(argv[0]);
     return 1;
 }
+#endif /* PG_NO_MAIN */

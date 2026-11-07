@@ -27,6 +27,13 @@ if [ -d "$ROOT_DIR/tests" ]; then
     python3 -m unittest discover -s "$ROOT_DIR/tests" -v
 fi
 
+echo "[3b/4] Charge state machine + cap assertion unit tests..."
+TESTS_BIN="$ROOT_DIR/tests/.test_charge_machine"
+clang -O1 -Wall -Wextra -Werror -Wno-unused-function \
+    -I "$MOD_DIR/src" "$ROOT_DIR/tests/test_charge_machine.c" -o "$TESTS_BIN"
+"$TESTS_BIN"
+rm -f "$TESTS_BIN"
+
 echo "[4/4] Packaging KernelSU module ($ZIP_OUT)..."
 rm -f "$ZIP_OUT"
 (

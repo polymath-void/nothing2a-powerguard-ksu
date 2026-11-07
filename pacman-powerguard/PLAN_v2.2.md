@@ -151,37 +151,32 @@ trust a cache.
 
 ---
 
-## 4. Final node table (implementation contract)
+## 4. Final node table (implementation contract, v2.3 state-scoped)
 
-`MAX_NODES` stays 32; `build_nodes()` returns **10** (full) / **3** (fast).
+`MAX_NODES` = 32. `build_nodes()` emits **16** nodes for `sleep`/`battery` (throttling profiles)
+and **10** for `balanced`/`performance` (caps-only). Fast sets: **9** and **3**.
 
-| # | Node | Fast set | Per-profile value source |
-|---|---|---|---|
-| 1 | `policy0/scaling_max_freq` | ✅ | `p0` |
-| 2 | `policy6/scaling_max_freq` | ✅ | `p6` |
-| 3 | `ged/parameters/gpu_cust_upbound_freq` | ✅ | `gpu` |
-| 4–6 | `/sys/block/sd{a,b,c}/queue/read_ahead_kb` | ❌ | `ra` |
-| 7 | `/proc/sys/vm/dirty_expire_centisecs` | ❌ | `exp` |
-| 8 | `/proc/sys/vm/dirty_writeback_centisecs` | ❌ | `wb` |
-| 9 | `/proc/sys/vm/dirty_ratio` | ❌ | `ratio` |
-| 10 | `/proc/sys/vm/swappiness` | ❌ | `swap` |
+| Node | sleep/battery | balanced/performance |
+|---|---|---|
+| `policy0|6/sugov_ext/up|down_rate_limit_us` (4) | written (holds ≥30 s, M15) | **not written**; released once on exit |
+| `policy0|6/scaling_max_freq` (2) | capped (1.2/1.4 GHz, 1.4/1.8 GHz) | released to `cpuinfo_max_freq` (kernel clamps) |
+| `/dev/cpuset/{background,system-background}/cpus` (2) | written (holds, M15) | **not written**; released once on exit |
+| `gpu_cust_upbound_freq` (1) | 692000 / 700000 | 905000 / 1010000 |
+| `sd{a,b,c}/queue/read_ahead_kb` (3) | 256 / 512 | 1024 |
+| `/proc/sys/vm/{dirty_expire,dirty_writeback,dirty_ratio,swappiness}` (4) | 6000/3000/25/100 | 3000/1500/20/100 or 2000/1000/30/100 |
 
-`Profile` struct: remove `up`, `down`, `bg`, `sysbg`. `apply_cpu()` / `apply_cpusets()` are
-retained as **deprecated no-ops** returning `0` with
-`deprecated: <verb> removed in v2.2 (vendor/system_server owns the node)` so that stale
-callers (old `do_apply`, external scripts) cannot hard-fail.
+`release_contested()` restores the six contested nodes from the persisted baseline, and
+**sanitizes a poisoned baseline** (a tuned value found in `orig.conf` falls back to the
+compiled default). Verified on device: `release -> up=1000 down=1000 bg=0-3 sysbg=0-3`
+despite the live `orig.conf` still recording `cpuset_bg=0-2`.
 
-**Drift classification (fixes D-36 and D-34's false DIFF):**
-for `*_max_freq` nodes the assertion becomes *cap honored* → `PASS iff live <= want`;
-all other nodes → `PASS iff live == want`. `status` prints the clamp explicitly:
+**Drift classification (D-34/D-36):** `*_max_freq` passes when `live <= want` (`OK(cap)`);
+non-cap nodes require equality; contested nodes in a caps-only profile print
+`IDLE … not managed in '<profile>'` instead of a permanent `DIFF`.
 
-```
-OK(cap) policy0/scaling_max_freq  want=1400000 live=1400000
-OK(cap) policy6/scaling_max_freq  want=1800000 live=1800000
-REL     policy0/scaling_max_freq  released->2000000, kernel clamp 1500000
-```
-
----
+**Charge machine (T3.6/T3.7):** `charge_decide()` and `override_expiry_reason()` are pure
+functions (no filesystem) covered by `tests/test_charge_machine.c` — **432 checks, 0 failures**,
+including 429 combinations asserting that an unplugged device never enters `HOLD`/`THERMAL_BYPASS`.
 
 ## 5. Implementation phases
 

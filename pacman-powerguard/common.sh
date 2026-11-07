@@ -330,6 +330,18 @@ restore_all() {
     log "restore_all: settings+anim+doze+hw from snapshot"
 }
 
+# Release the contested nodes to their baseline values (state-scoped control, D1/M15).
+# Used when leaving a throttling profile; never re-assert the tuned values while awake.
+release_contested_shell() {
+    local up dn bg sbg
+    up=$(orig_val cpu_up);        [ -n "$up" ]  || up=1000
+    dn=$(orig_val cpu_down);      [ -n "$dn" ]  || dn=1000
+    bg=$(orig_val cpuset_bg);     [ -n "$bg" ]  || bg=0-3
+    sbg=$(orig_val cpuset_sysbg); [ -n "$sbg" ] || sbg=0-5
+    apply_cpu "$up" "$dn"
+    apply_cpusets "$bg" "$sbg"
+}
+
 # Runtime profile matrix (NO screen_brightness_mode clobbering, NO live swapoff)
 do_apply() {
     case "$1" in
@@ -356,9 +368,8 @@ do_apply() {
             if [ -x "$BIN" ]; then
                 "$BIN" apply_hw balanced 2>/dev/null
             else
-                apply_cpu 1000 4000
+                release_contested_shell
                 apply_cpu_caps 2000000 2800000
-                apply_cpusets 0-2 0-3
                 gpu_cap 905000
                 apply_io 1024
                 apply_vm 3000 1500 20 100
@@ -372,9 +383,8 @@ do_apply() {
             if [ -x "$BIN" ]; then
                 "$BIN" apply_hw performance 2>/dev/null
             else
-                apply_cpu 500 20000
+                release_contested_shell
                 apply_cpu_caps 2000000 2800000
-                apply_cpusets 0-3 0-5
                 gpu_cap 1010000
                 apply_io 1024
                 apply_vm 2000 1000 30 100

@@ -37,10 +37,27 @@ fi
 nohup /system/bin/sh -c '
     RDIR=/data/local/tmp/pg_uninstall
     until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 2; done
-    sleep 5
+    sleep 8
     MODDIR="$RDIR"
     . "$RDIR/common.sh"
-    restore_settings
-    rm -f /data/adb/ksu-perfbatt.log /data/adb/ksu-perfbatt.log.old
-    rm -rf /data/adb/pacman-powerguard "$RDIR"
+
+    # Verified restore (D-40): never delete the user baseline until the framework accepted it.
+    want=$(orig_val timeout); [ -n "$want" ] || want=600000
+    i=0; verified=0
+    while [ "$i" -lt 5 ]; do
+        i=$((i + 1))
+        restore_settings
+        got=$(settings get system screen_off_timeout 2>/dev/null)
+        if [ "$got" = "$want" ]; then verified=1; break; fi
+        echo "[$(date "+%F %T")] uninstall: restore not verified yet (want=$want got=$got attempt $i)" >> /data/adb/ksu-perfbatt.log
+        sleep 10
+    done
+
+    if [ "$verified" = "1" ]; then
+        echo "[$(date "+%F %T")] uninstall: restore verified, removing state" >> /data/adb/ksu-perfbatt.log
+        rm -f /data/adb/ksu-perfbatt.log.old
+        rm -rf /data/adb/pacman-powerguard "$RDIR"
+    else
+        echo "[$(date "+%F %T")] uninstall: restore UNVERIFIED — baseline kept at $RDIR for next boot" >> /data/adb/ksu-perfbatt.log
+    fi
 ' </dev/null >/dev/null 2>&1 &

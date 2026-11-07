@@ -1,6 +1,6 @@
 id=pacman-powerguard
 name=PowerGuard (Pacman MT6886)
-version=v2.2
-versionCode=220
+version=v2.3
+versionCode=230
 author=polymath
-description=PowerGuard v2.2 (MT6886): native C daemon, verified writes, 80% battery protection + full-cycle override, thermal guard, verified doze, AOD-aware sleep. Bootstrapping...
+description=PowerGuard v2.3 (MT6886): charge state machine (IDLE/HOLD/FULL_OVERRIDE/THERMAL_BYPASS), state-scoped CPU control, verified writes, 80% battery protection, verified doze, AOD-aware sleep.
