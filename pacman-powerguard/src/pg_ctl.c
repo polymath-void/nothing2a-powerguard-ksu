@@ -8,12 +8,13 @@
 #include <sched.h>
 #include <time.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <errno.h>
 
-#define PG_VERSION   "v2.1"
+#define PG_VERSION   "v2.2"
 #define DEFAULT_MOD  "/data/adb/modules/pacman-powerguard"
 /* Persistent state lives OUTSIDE the module dir so KSU reinstall/update cannot wipe it (D-27). */
 #define PERSIST_DIR  "/data/adb/pacman-powerguard"
@@ -22,6 +23,13 @@
 #define CHARGE_FULL  PERSIST_DIR "/charge_full"
 #define PG_LOG       "/data/adb/ksu-perfbatt.log"
 #define PG_LOG_MAX   (512 * 1024)
+#define PG_DOZE_STATE PERSIST_DIR "/.doze_state"
+#define PG_BASELINE_MARK PERSIST_DIR "/.hw_saved"
+
+/* Set by SIGTERM/SIGINT/SIGHUP; checked at the top of every daemon iteration (D-37). */
+static volatile sig_atomic_t g_stop = 0;
+/* Which screen-state source answered last (reported by `pg_ctl status`). */
+static const char *g_screen_src = "(unset)";
 
 #define CPUF   "/sys/devices/system/cpu/cpufreq"
 #define PSY    "/sys/class/power_supply"
@@ -85,7 +93,7 @@ static int write_if_diff(const char *path, const char *val) {
     /* 1. Fast read: if file already holds exact value, no write needed */
     char cur[128];
     int have_cur = (safe_read(path, cur, sizeof(cur)) == 0);
-    if (have_cur && strcmp(cur, val) == 0) return 0;
+    if (have_cur && strcmp(cur, val) == 0) return 2;   /* 2 = already equal */
 
     WriteCache *e = NULL;
     for (int i = 0; i < g_write_cache_count; i++) {
@@ -100,7 +108,7 @@ static int write_if_diff(const char *path, const char *val) {
           service) changed the node since, it is drift and gets re-asserted. */
     if (e && have_cur && e->readback[0] != '\0' &&
         strcmp(e->attempted_val, val) == 0 && strcmp(e->readback, cur) == 0) {
-        return 0;
+        return 2;                                       /* 2 = kernel clamp, still held */
     }
 
     /* 3. Register new path in cache */
@@ -141,8 +149,18 @@ static void apply_cpusets(const char *bg, const char *sysbg) {
     if (sysbg && *sysbg) write_if_diff("/dev/cpuset/system-background/cpus", sysbg);
 }
 
-static void apply_charge_bypass(const char *val) {
-    write_if_diff(BYPASS, val);
+/*
+ * Charge-bypass write with readback verification (D-38).
+ * Returns 0 = node holds the requested value, 1 = write rejected or overwritten.
+ * The daemon must never report "engaged"/"released" without this returning 0.
+ */
+static int apply_charge_bypass(const char *val) {
+    int rc = write_if_diff(BYPASS, val);
+    if (rc == 1) return 1;                  /* open/write failed */
+
+    char rb[32];
+    if (safe_read(BYPASS, rb, sizeof(rb)) != 0) return 1;
+    return (strcmp(rb, val) == 0) ? 0 : 1;  /* readback is the only truth */
 }
 
 static void apply_gpu(const char *khz) {
@@ -239,16 +257,33 @@ static int build_nodes(const Profile *p, Node *n, int fast_only) {
     return c;
 }
 
-/*
- * Single-pass sub-40us hardware profile application.
- * Zero Java VM spawns, zero shell forks, fully cached and kernel-safe.
- */
-static int apply_hw_profile(const char *mode, int fast_only) {
+static int count_nodes(const char *mode, int fast_only) {
     const Profile *p = find_profile(mode);
-    if (!p) return 1;
+    if (!p) return 0;
+    Node n[MAX_NODES];
+    return build_nodes(p, n, fast_only);
+}
+
+/*
+ * Single-pass hardware profile application.
+ * Zero Java VM spawns, zero shell forks, fully cached and kernel-safe.
+ * `applied` (optional) receives the number of nodes that landed (0 applied / 1 failed / 2 skipped).
+ * Returns 0 on success, 1 when the profile name is unknown.
+ */
+static int apply_hw_profile(const char *mode, int fast_only, int *applied) {
+    const Profile *p = find_profile(mode);
+    if (!p) {
+        if (applied) *applied = 0;
+        return 1;
+    }
     Node n[MAX_NODES];
     int c = build_nodes(p, n, fast_only);
-    for (int i = 0; i < c; i++) write_if_diff(n[i].path, n[i].val);
+    int ok = 0;
+    for (int i = 0; i < c; i++) {
+        int rc = write_if_diff(n[i].path, n[i].val);
+        if (rc != 1) ok++;      /* 0 = written, 2 = already correct or clamp held */
+    }
+    if (applied) *applied = ok;
     return 0;
 }
 
@@ -274,7 +309,7 @@ static int drift_report(const char *eff) {
         printf("  %-4s %-36s want=%-8s live=%s\n", ok ? "OK" : "DIFF", parent, n[i].val, live);
     }
     printf("drift: %d/%d differ", diffs, c);
-    if (diffs) printf(" (scaling_max_freq below want = kernel OPP clamp; others heal within ~10 min)");
+    if (diffs) printf(" (owners: scaling_max_freq=kernel OPP clamp, sugov/perf HAL, cpuset=system_server)");
     printf("\n");
     return diffs;
 }
@@ -282,8 +317,58 @@ static int drift_report(const char *eff) {
 /* Per-boot hardware baseline. Called from service.sh AFTER sys.boot_completed and BEFORE any
  * PowerGuard mutation, so it captures Android/init stock (not pre-init kernel defaults, D-28).
  * Overwrites: sysfs resets every boot, so a fresh snapshot is always the truth. */
+/* Declared here because snapshot_hw (below) must be able to log rejections. */
+static void daemon_log(const char *msg);
+
+/*
+ * Per-install hardware baseline (once-ever; guarded by PG_BASELINE_MARK in the shell wrapper).
+ * Written atomically (tmp + rename) and validated before it can replace a good baseline (D-32):
+ *  - must contain cpu_up= / cpu_down= / cpu_max_p0=, otherwise the snapshot was taken too early
+ *  - must not contain a value that equals a tuned profile value (cpuset_bg=0-2), which is how
+ *    the live device's baseline got poisoned
+ */
+static int snapshot_is_sane(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char buf[8192];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    buf[n] = '\0';
+    fclose(f);
+    if (!strstr(buf, "cpu_up=")) return 0;
+    if (!strstr(buf, "cpu_down=")) return 0;
+    if (!strstr(buf, "cpu_max_p0=")) return 0;
+    return 1;
+}
+
+/* Reject a capture that already contains one of PowerGuard's own tuned values.
+ * Comparing against the module's profile tables (not a hardcoded "stock") keeps this
+ * correct across OTA changes to the vendor defaults, while still catching the observed
+ * poisoning: cpuset_bg=0-2 (platform 0-3), cpu_down=4000 (stock 1000). */
+static int snapshot_looks_poisoned(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char buf[8192];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    buf[n] = '\0';
+    fclose(f);
+
+    static const char *pats[] = {
+        "cpuset_bg=0-1", "cpuset_bg=0-2",
+        "cpuset_sysbg=0-2", "cpuset_sysbg=0-3",
+        "cpu_up=25000", "cpu_up=20000", "cpu_up=500",
+        "cpu_down=500", "cpu_down=20000", "cpu_down=4000",
+    };
+    for (size_t i = 0; i < sizeof(pats) / sizeof(pats[0]); i++) {
+        if (strstr(buf, pats[i]) != NULL) return 1;
+    }
+    return 0;
+}
+
 static int snapshot_hw(const char *orig_file) {
-    FILE *fp = fopen(orig_file, "w");
+    char tmp[320], line[160];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", orig_file);
+
+    FILE *fp = fopen(tmp, "w");
     if (!fp) return 1;
 
     static const struct { const char *key, *path; } K[] = {
@@ -316,7 +401,36 @@ static int snapshot_hw(const char *orig_file) {
         }
         closedir(d);
     }
+
+    /* Provenance: which boot produced this baseline. */
+    if (safe_read("/proc/sys/kernel/random/boot_id", buf, sizeof(buf)) == 0) {
+        snprintf(line, sizeof(line), "snapshot_boot=%s\n", buf);
+        fputs(line, fp);
+    }
+    fprintf(fp, "snapshot_epoch=%ld\n", (long)time(NULL));
+
+    int flushed = (fflush(fp) == 0);
+    if (flushed) fsync(fileno(fp));
     fclose(fp);
+
+    if (!flushed || !snapshot_is_sane(tmp)) {
+        unlink(tmp);
+        daemon_log("baseline: rejected (incomplete snapshot, sensors not ready)");
+        return 1;
+    }
+    if (snapshot_looks_poisoned(tmp)) {
+        /* Never install a baseline that already contains our own tuned values (D-32).
+         * Rejecting is self-healing: the caller skips all mutations this boot, so the
+         * retry on the next boot captures genuine platform values. */
+        unlink(tmp);
+        daemon_log("baseline: rejected (tuned value captured) — no mutations this pass");
+        return 1;
+    }
+    if (rename(tmp, orig_file) != 0) {
+        unlink(tmp);
+        return 1;
+    }
+    daemon_log("baseline: captured (atomic)");
     return 0;
 }
 
@@ -355,16 +469,20 @@ static int pin_pid(pid_t pid, const char *core_str) {
 static int is_screen_awake(void) {
     char prop[PROP_VALUE_MAX];
     if (__system_property_get("debug.tracing.screen_state", prop) > 0 && prop[0] != '\0') {
+        g_screen_src = "tracing_prop";
         return (prop[0] == '2') ? 1 : 0;
     }
     char buf[32];
     if (safe_read("/sys/class/leds/lcd-backlight/brightness", buf, sizeof(buf)) == 0) {
+        g_screen_src = "backlight";
         return (atoi(buf) > 0) ? 1 : 0;
     }
     if (safe_read("/sys/class/drm/card0-DSI-1/dpms", buf, sizeof(buf)) == 0) {
+        g_screen_src = "dpms";
         if (strcmp(buf, "Off") == 0) return 0;
         if (strcmp(buf, "On") == 0) return 1;
     }
+    g_screen_src = "fallback_awake";
     return 1;
 }
 
@@ -452,17 +570,22 @@ static int apply_named_profile(const char *name) {
     fprintf(fp, "%s\n", name);
     fclose(fp);
 
+    int applied = 0, total = 0;
+    const char *target = (strcmp(name, "auto") == 0) ? "balanced" : name;
+    if (apply_hw_profile(target, 0, &applied) != 0) return 1;
+    total = count_nodes(target, 0);
+
+    char msg[160];
     if (strcmp(name, "auto") == 0) {
-        apply_hw_profile("balanced", 0);
-        daemon_log("action: profile set to auto (balanced primed)");
-        printf("Profile set to: auto (hybrid balanced active)\n");
+        snprintf(msg, sizeof(msg), "action: profile set to auto (balanced primed, %d/%d nodes%s)",
+                 applied, total, applied == total ? "" : " — WARN rejected nodes");
+        printf("Profile set to: auto (hybrid balanced active) — %d/%d nodes\n", applied, total);
     } else {
-        apply_hw_profile(name, 0);
-        char msg[128];
-        snprintf(msg, sizeof(msg), "action: profile set to %s", name);
-        daemon_log(msg);
-        printf("Profile set to: %s\n", name);
+        snprintf(msg, sizeof(msg), "action: profile set to %s (%d/%d nodes%s)",
+                 name, applied, total, applied == total ? "" : " — WARN rejected nodes");
+        printf("Profile set to: %s (%d/%d nodes)\n", name, applied, total);
     }
+    daemon_log(msg);
     return 0;
 }
 
@@ -488,7 +611,13 @@ static int toggle_full_charge(void) {
     } else {
         FILE *fp = fopen(CHARGE_FULL, "w");
         if (fp) { fprintf(fp, "1\n"); fclose(fp); }
-        apply_charge_bypass("0");
+        int rc = apply_charge_bypass("0");
+        if (rc != 0) {
+            unlink(CHARGE_FULL);            /* do not leave a flag the hardware ignores */
+            daemon_log("action: immediate full charge FAILED (battery/disable not verified)");
+            printf("\n>>> Immediate Full Charge: FAILED — battery/disable did not accept 0\n");
+            return 1;
+        }
         daemon_log("action: immediate full charge engaged");
         printf("\n>>> Immediate Full Charge: ENGAGED! Will charge to 100%% (one-shot override)\n");
     }
@@ -508,7 +637,10 @@ static int toggle_charge_limit(const char *arg) {
         fprintf(fp, "%s %d %d\n", cc.on ? "on" : "off", cc.limit, cc.resume);
         fclose(fp);
     }
-    if (!cc.on) apply_charge_bypass("0");
+    if (!cc.on && apply_charge_bypass("0") != 0) {
+        daemon_log("action: limit disabled but battery/disable=0 not verified");
+        printf("\n>>> WARN: battery/disable did not accept 0 (check SELinux/sysfs)\n");
+    }
     printf("\n>>> Battery Protection Limit: %s (%d%% cap, resume at %d%%)\n",
            cc.on ? "ENABLED" : "DISABLED", cc.limit, cc.resume);
     return 0;
@@ -605,16 +737,27 @@ static int cmd_action(int argc, char **argv, const char *moddir) {
     return cycle_profile();
 }
 
+static void on_stop_signal(int sig) {
+    (void)sig;
+    g_stop = 1;         /* handler is async-signal-safe: flag only, no stdio */
+}
+
 /*
  * Native C Zero-Overhead Hybrid Daemon.
  * - Zero shell forks, zero Java VM (settings/device_config) spawns on wake/sleep.
- * - Sub-second (1s) wake detection with <40us kernel transition to full hybrid boost.
+ * - 1 s wake detection. Measured `apply_hw` transition = 32.4 ms end-to-end (PLAN_v2.2 §1 M8);
+ *   the earlier "<40us" claim was a single-syscall number, not a transition.
  * - Thermal guard + charge limit run in EVERY mode (D-26); profiles only in auto.
+ * - SIGTERM/SIGINT/SIGHUP release the charge bypass and remove the pidfile before exit (D-37).
  */
 static int run_daemon(const char *moddir) {
     char pidfile[256], rtfile[256], logmsg[256];
     snprintf(pidfile, sizeof(pidfile), "%s/state/daemon.pid", moddir);
     snprintf(rtfile, sizeof(rtfile), "%s/state/runtime", moddir);
+
+    signal(SIGTERM, on_stop_signal);
+    signal(SIGINT,  on_stop_signal);
+    signal(SIGHUP,  on_stop_signal);
 
     /* Single-instance lock check */
     char old_pid_str[32];
@@ -641,17 +784,20 @@ static int run_daemon(const char *moddir) {
     pin_pid(getpid(), "0,1");
     if (nice(10) == -1 && errno != 0) { /* non-fatal */ }
 
-    /* Clear any stale bypass on startup */
-    apply_charge_bypass("0");
+    /* Clear any stale bypass on startup and prove the write landed (D-38). */
+    if (apply_charge_bypass("0") != 0) {
+        daemon_log("startup: WARN battery/disable=0 not verified (guard may be degraded)");
+    }
 
     char last_eff[32] = "";
     char last_key[128] = "";
     int thermal_throttled = 0, thermal_bypass = 0, limit_hold = 0, unplug_ticks = 0;
+    int bypass_fail = 0;
     unsigned int tick = 0;
 
     daemon_log("pg_ctl " PG_VERSION " native C hybrid daemon started (zero-fork, zero-JVM mode)");
 
-    while (1) {
+    while (!g_stop) {
         int awake = is_screen_awake();
 
         /*
@@ -661,6 +807,7 @@ static int run_daemon(const char *moddir) {
         if (!awake && strcmp(last_eff, "sleep") == 0) {
             sleep(1);
             tick++;
+            if (g_stop) break;
             if (is_screen_awake()) {
                 awake = 1;
             } else if (tick % 5 != 0) {
@@ -669,6 +816,7 @@ static int run_daemon(const char *moddir) {
         } else {
             sleep(2);
             tick++;
+            if (g_stop) break;
             awake = is_screen_awake();
         }
 
@@ -738,12 +886,25 @@ static int run_daemon(const char *moddir) {
             snprintf(logmsg, sizeof(logmsg), "charge: resumed at %d%%", cap);
             daemon_log(logmsg);
         }
-        apply_charge_bypass((thermal_bypass || limit_hold) ? "1" : "0");
+        /* Invariant: battery/disable == 1  <=>  state in {HOLD, THERMAL_BYPASS}.
+         * The write is verified by readback; an unverified write is logged once (D-38). */
+        int want_bypass = (thermal_bypass || limit_hold);
+        if (apply_charge_bypass(want_bypass ? "1" : "0") != 0) {
+            if (!bypass_fail) {
+                bypass_fail = 1;
+                snprintf(logmsg, sizeof(logmsg),
+                         "charge: WARN bypass not verified (want=%d) — invariant broken", want_bypass);
+                daemon_log(logmsg);
+            }
+        } else if (bypass_fail) {
+            bypass_fail = 0;
+            daemon_log("charge: bypass write verified again");
+        }
 
         const char *eff = mode;
         if (!is_auto) {
             last_eff[0] = '\0';
-            if (tick % 300 == 0) apply_hw_profile(mode, 1);  /* heal manual profile drift too */
+            if (tick % 300 == 0) apply_hw_profile(mode, 1, NULL);  /* heal manual profile drift too */
         } else {
             if (thermal_throttled)  eff = "battery";
             else if (!awake)        eff = "sleep";
@@ -751,14 +912,15 @@ static int run_daemon(const char *moddir) {
             else                    eff = "balanced";
 
             if (strcmp(eff, last_eff) != 0) {
-                apply_hw_profile(eff, 0);
+                int applied = 0;
+                apply_hw_profile(eff, 0, &applied);
                 snprintf(logmsg, sizeof(logmsg), "auto: %s -> %s (awake=%d chg=%d temp=%d soc=%d cap=%d)",
                          last_eff[0] ? last_eff : "init", eff, awake, chg, temp, soc, cap);
                 daemon_log(logmsg);
                 copy_str(last_eff, sizeof(last_eff), eff);
             } else if (tick % 300 == 0) {
                 /* Drift safety check every ~10 minutes (300 ticks * 2s) */
-                apply_hw_profile(eff, 1);
+                apply_hw_profile(eff, 1, NULL);
             }
         }
 
@@ -788,7 +950,37 @@ static int run_daemon(const char *moddir) {
             set_description(moddir, desc);
         }
     }
+
+    /* Shutdown contract (D-37): never leave the charger cut off on exit. */
+    int rel = apply_charge_bypass("0");
+    unlink(pidfile);
+    if (rel != 0) daemon_log("shutdown: WARN battery/disable=0 not verified");
+    else          daemon_log("shutdown: bypass released, pidfile removed");
     return 0;
+}
+
+/* Baseline provenance (T1.4/T1.5): valid only when CPU keys were actually captured. */
+static void print_baseline_state(void) {
+    FILE *f = fopen(PERSIST_DIR "/orig.conf", "r");
+    if (!f) { printf("baseline=missing "); return; }
+    char line[160], boot[48] = "";
+    int has_cpu_up = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "cpu_up=", 7) == 0) has_cpu_up = 1;
+        if (strncmp(line, "snapshot_boot=", 14) == 0) copy_str(boot, sizeof(boot), line + 14);
+    }
+    fclose(f);
+    for (char *p = boot; *p; p++) if (*p == '\n' || *p == '\r') { *p = '\0'; break; }
+    printf("baseline=%s%s%s ", has_cpu_up ? "valid" : "INCOMPLETE",
+           boot[0] ? " boot=" : "", boot);
+}
+
+/* Doze status comes from the verified-apply marker written by common.sh (no JVM in status). */
+static void print_doze_state(void) {
+    char buf[64] = "";
+    if (safe_read(PG_DOZE_STATE, buf, sizeof(buf)) != 0) { printf("doze=unknown"); return; }
+    if (strncmp(buf, "verified", 8) == 0) printf("doze=on(%s)", buf);
+    else printf("doze=off(%s)", buf);
 }
 
 static int cmd_status(const char *moddir) {
@@ -805,10 +997,14 @@ static int cmd_status(const char *moddir) {
     read_charge_cfg(&cc);
 
     printf("PowerGuard %s\n", PG_VERSION);
-    printf("mode=%s effective=%s screen=%s\n", mode, eff, is_screen_awake() ? "on" : "off");
+    int awake = is_screen_awake();
+    printf("mode=%s effective=%s screen=%s src=%s\n", mode, eff, awake ? "on" : "off", g_screen_src);
     printf("battery=%d%% temp=%d.%dC soc=%d.%dC charger=%d bypass(disable)=%d\n",
            read_int(PSY "/battery/capacity", -1), temp / 10, abs(temp % 10),
            soc / 1000, abs((soc % 1000) / 100), read_int(PSY "/usb/online", 0), read_int(BYPASS, -1));
+    print_baseline_state();
+    print_doze_state();
+    printf("\n");
     printf("charge: limit=%s %d/%d full_once=%d", cc.on ? "on" : "off", cc.limit, cc.resume,
            access(CHARGE_FULL, F_OK) == 0);
     kv_get(rt, "hold", v, sizeof(v));    printf(" hold=%s", v[0] ? v : "?");
@@ -878,7 +1074,12 @@ int main(int argc, char **argv) {
         return 1;
     } else if (strcmp(cmd, "apply_hw") == 0) {
         if (argc < 3) return 1;
-        return apply_hw_profile(argv[2], 0);
+        int applied = 0;
+        int rc = apply_hw_profile(argv[2], 0, &applied);
+        int total = count_nodes(argv[2], 0);
+        printf("apply_hw %s: %d/%d nodes%s\n", argv[2], applied, total,
+               applied == total ? "" : " (WARN rejected nodes)");
+        return rc;
     } else if (strcmp(cmd, "apply_cpu") == 0) {
         if (argc < 4) return 1;
         apply_cpu(argv[2], argv[3]);
@@ -893,7 +1094,7 @@ int main(int argc, char **argv) {
         return 0;
     } else if (strcmp(cmd, "charge_bypass") == 0) {
         if (argc < 3) return 1;
-        apply_charge_bypass(argv[2]);
+        return apply_charge_bypass(argv[2]);
         return 0;
     } else if (strcmp(cmd, "apply_gpu") == 0) {
         if (argc < 3) return 1;

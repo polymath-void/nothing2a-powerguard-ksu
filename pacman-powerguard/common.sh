@@ -113,36 +113,78 @@ apply_anim() {
     sput global animator_duration_scale    "$1"
 }
 
-DOZE_KEYS="light_after_inactive_to light_pre_idle_to light_idle_to light_idle_factor light_max_idle_to inactive_to sensing_to locating_to location_accuracy motion_inactive_to idle_after_inactive_to idle_pending_to max_idle_pending_to idle_to max_idle_to"
+# 11 keys are actually written; DOZE_KEYS must list exactly those (restore iterates the same set).
+DOZE_KEYS="light_after_inactive_to light_pre_idle_to light_idle_to light_idle_factor light_max_idle_to inactive_to sensing_to locating_to motion_inactive_to idle_after_inactive_to idle_pending_to"
+
+doze_val() {
+    case "$1" in
+        light_after_inactive_to) echo 30000 ;;
+        light_pre_idle_to)       echo 60000 ;;
+        light_idle_to)           echo 300000 ;;
+        light_idle_factor)       echo 2.0 ;;
+        light_max_idle_to)       echo 900000 ;;
+        inactive_to)             echo 600000 ;;
+        sensing_to)              echo 0 ;;
+        locating_to)             echo 0 ;;
+        motion_inactive_to)      echo 0 ;;
+        idle_after_inactive_to)  echo 0 ;;
+        idle_pending_to)         echo 60000 ;;
+        *) return 1 ;;
+    esac
+}
 
 # Snapshot Stage 1: Hardware sysfs & procfs ONLY (safe during post-fs-data)
+# The native path validates the capture (cpu_up/cpu_down present, no tuned values) and only then
+# commits it atomically; the marker is touched ONLY on success so a too-early boot retries later.
 save_orig_hw() {
-    [ -f "$PERSIST_DIR/.hw_saved" ] && return 0
-    if [ -x "$BIN" ]; then
-        "$BIN" snapshot_hw "$ORIG_FILE" 2>/dev/null
-    else
-        if ! grep -q "^cpu_up=" "$ORIG_FILE" 2>/dev/null; then
-            {
-                echo "cpu_up=$(cat /sys/devices/system/cpu/cpufreq/policy0/sugov_ext/up_rate_limit_us 2>/dev/null)"
-                echo "cpu_down=$(cat /sys/devices/system/cpu/cpufreq/policy0/sugov_ext/down_rate_limit_us 2>/dev/null)"
-                echo "gpu_up=$(cat /sys/module/ged/parameters/gpu_cust_upbound_freq 2>/dev/null)"
-                echo "vm_expire=$(cat /proc/sys/vm/dirty_expire_centisecs 2>/dev/null)"
-                echo "vm_writeback=$(cat /proc/sys/vm/dirty_writeback_centisecs 2>/dev/null)"
-                echo "vm_ratio=$(cat /proc/sys/vm/dirty_ratio 2>/dev/null)"
-                echo "vm_swap=$(cat /proc/sys/vm/swappiness 2>/dev/null)"
-                echo "cpu_max_p0=$(cat /sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq 2>/dev/null)"
-                echo "cpu_max_p6=$(cat /sys/devices/system/cpu/cpufreq/policy6/cpuinfo_max_freq 2>/dev/null)"
-                echo "cpuset_bg=$(cat /dev/cpuset/background/cpus 2>/dev/null)"
-                echo "cpuset_sysbg=$(cat /dev/cpuset/system-background/cpus 2>/dev/null)"
-                for d in sda sdb sdc; do
-                    [ -e "/sys/block/$d/queue/read_ahead_kb" ] && \
-                        echo "ra_$d=$(cat /sys/block/$d/queue/read_ahead_kb 2>/dev/null)"
-                done
-            } >> "$ORIG_FILE"
+    if [ -f "$PERSIST_DIR/.hw_saved" ]; then
+        # Migration (D-32): an incomplete or already-tuned baseline is worthless — the marker
+        # is dropped so the next clean boot re-captures. Cheap: no daemon/config involvement.
+        if [ ! -f "$ORIG_FILE" ] \
+           || ! grep -q "^cpu_up=." "$ORIG_FILE" 2>/dev/null \
+           || grep -qE "^(cpuset_bg=0-[12]|cpu_up=(25000|20000|500)|cpu_down=(500|20000|4000))$" "$ORIG_FILE" 2>/dev/null; then
+            log "baseline: existing file missing/incomplete/poisoned -> re-capture armed"
+            rm -f "$PERSIST_DIR/.hw_saved"
+        else
+            return 0
         fi
     fi
+    if [ -x "$BIN" ]; then
+        if "$BIN" snapshot_hw "$ORIG_FILE" 2>/dev/null; then
+            touch "$PERSIST_DIR/.hw_saved"
+            log "snapshot_hw saved -> $ORIG_FILE"
+            return 0
+        fi
+        log "snapshot_hw deferred (incomplete capture, will retry after boot)"
+        return 1
+    fi
+    if ! grep -q "^cpu_up=." "$ORIG_FILE" 2>/dev/null; then
+        {
+            echo "cpu_up=$(cat /sys/devices/system/cpu/cpufreq/policy0/sugov_ext/up_rate_limit_us 2>/dev/null)"
+            echo "cpu_down=$(cat /sys/devices/system/cpu/cpufreq/policy0/sugov_ext/down_rate_limit_us 2>/dev/null)"
+            echo "gpu_up=$(cat /sys/module/ged/parameters/gpu_cust_upbound_freq 2>/dev/null)"
+            echo "vm_expire=$(cat /proc/sys/vm/dirty_expire_centisecs 2>/dev/null)"
+            echo "vm_writeback=$(cat /proc/sys/vm/dirty_writeback_centisecs 2>/dev/null)"
+            echo "vm_ratio=$(cat /proc/sys/vm/dirty_ratio 2>/dev/null)"
+            echo "vm_swap=$(cat /proc/sys/vm/swappiness 2>/dev/null)"
+            echo "cpu_max_p0=$(cat /sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq 2>/dev/null)"
+            echo "cpu_max_p6=$(cat /sys/devices/system/cpu/cpufreq/policy6/cpuinfo_max_freq 2>/dev/null)"
+            echo "cpuset_bg=$(cat /dev/cpuset/background/cpus 2>/dev/null)"
+            echo "cpuset_sysbg=$(cat /dev/cpuset/system-background/cpus 2>/dev/null)"
+            for d in sda sdb sdc; do
+                [ -e "/sys/block/$d/queue/read_ahead_kb" ] && \
+                    echo "ra_$d=$(cat /sys/block/$d/queue/read_ahead_kb 2>/dev/null)"
+            done
+            echo "snapshot_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+            echo "snapshot_epoch=$(date +%s)"
+        } > "$ORIG_FILE.tmp" 2>/dev/null
+    fi
+    if grep -q "^cpu_up=." "$ORIG_FILE.tmp" 2>/dev/null; then
+        mv -f "$ORIG_FILE.tmp" "$ORIG_FILE" 2>/dev/null
+    fi
+    rm -f "$ORIG_FILE.tmp" 2>/dev/null
     touch "$PERSIST_DIR/.hw_saved"
-    log "snapshot_hw saved -> $ORIG_FILE"
+    log "snapshot_hw saved (shell fallback) -> $ORIG_FILE"
 }
 
 # Snapshot Stage 2: Android Settings & DeviceConfig (safe ONLY after sys.boot_completed=1)
@@ -193,21 +235,38 @@ restore_display() {
     v=$(orig_val peak);    [ -n "$v" ] && sput system peak_refresh_rate "$v"  || sput system peak_refresh_rate 120.1
 }
 
+# D-31: device_idle writes are volatile and can silently fail while system_server settles.
+# Contract: never cache before verify; retry 12 x 5s; cache is per-boot (boot_id) only.
 doze_aggressive() {
-    local cfile="$STATE_DIR/.cache_doze"
-    [ -f "$cfile" ] && [ "$(cat "$cfile" 2>/dev/null)" = "aggressive" ] && return 0
-    device_config put device_idle light_after_inactive_to 30000    >/dev/null 2>&1
-    device_config put device_idle light_pre_idle_to       60000    >/dev/null 2>&1
-    device_config put device_idle light_idle_to           300000   >/dev/null 2>&1
-    device_config put device_idle light_idle_factor       2.0      >/dev/null 2>&1
-    device_config put device_idle light_max_idle_to       900000   >/dev/null 2>&1
-    device_config put device_idle inactive_to             600000   >/dev/null 2>&1
-    device_config put device_idle sensing_to              0        >/dev/null 2>&1
-    device_config put device_idle locating_to             0        >/dev/null 2>&1
-    device_config put device_idle motion_inactive_to      0        >/dev/null 2>&1
-    device_config put device_idle idle_after_inactive_to  0        >/dev/null 2>&1
-    device_config put device_idle idle_pending_to         60000    >/dev/null 2>&1
-    echo "aggressive" > "$cfile" 2>/dev/null
+    local cfile="$STATE_DIR/.cache_doze" boot_id want bid k i=0 ok=0 got
+    boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+    if [ -f "$cfile" ]; then
+        read -r want bid < "$cfile" 2>/dev/null
+        if [ "$want" = "aggressive" ] && [ -n "$boot_id" ] && [ "$bid" = "$boot_id" ]; then
+            return 0
+        fi
+    fi
+    while [ "$i" -lt 12 ]; do
+        i=$((i + 1))
+        for k in $DOZE_KEYS; do
+            device_config put device_idle "$k" "$(doze_val "$k")" >/dev/null 2>&1
+        done
+        ok=0
+        for k in $DOZE_KEYS; do
+            got=$(device_config get device_idle "$k" 2>/dev/null)
+            [ "$got" = "$(doze_val "$k")" ] && ok=$((ok + 1))
+        done
+        if [ "$ok" -eq 11 ]; then
+            printf 'aggressive %s\n' "$boot_id" > "$cfile" 2>/dev/null
+            echo "verified=11/11 boot=$boot_id epoch=$(date +%s)" > "$PERSIST_DIR/.doze_state" 2>/dev/null
+            log "doze: applied and verified (11/11, attempt $i)"
+            return 0
+        fi
+        sleep 5
+    done
+    echo "failed $ok/11 boot=$boot_id epoch=$(date +%s)" > "$PERSIST_DIR/.doze_state" 2>/dev/null
+    log "doze: apply FAILED after 12 attempts ($ok/11)"
+    return 1
 }
 
 doze_restore() {
@@ -226,6 +285,7 @@ doze_restore() {
             device_config delete device_idle "$k" >/dev/null 2>&1
         done
     fi
+    echo "cleared epoch=$(date +%s)" > "$PERSIST_DIR/.doze_state" 2>/dev/null
 }
 
 # Android settings + doze restore (needs system_server; safe ONLY after sys.boot_completed=1)

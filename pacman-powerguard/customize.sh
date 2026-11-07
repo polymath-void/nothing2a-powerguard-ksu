@@ -1,10 +1,10 @@
 #!/system/bin/sh
-# PowerGuard install script (v2.1)
+# PowerGuard install script (v2.2)
 
-ui_print "- PowerGuard v2.1 for Pacman (MT6886 / Dimensity 7200 Pro)"
-ui_print "- Zero-Latency Hybrid Engine: Pure Native C Daemon (zero Java VM spawns)"
-ui_print "- New: 80% Smart Battery Protection + One-Shot 100% Charge Override"
-ui_print "- New: KernelSU Interactive Cockpit Action Trigger + Full AOD Support"
+ui_print "- PowerGuard v2.2 for Pacman (MT6886 / Dimensity 7200 Pro)"
+ui_print "- Native C daemon: zero Java VM spawns on wake/sleep; verified sysfs writes"
+ui_print "- 80% battery protection + one-shot 100% override; thermal guard in every mode"
+ui_print "- Verified doze apply (12x5s retry); AOD-aware screen detection; safe shutdown"
 ui_print "- Protection: Zero auto-brightness clobbering, persistent stock snapshots"
 ui_print "- Default: AUTO mode (charging->perf, screen off/AOD->sleep, awake->balanced)"
 

@@ -1,6 +1,6 @@
 id=pacman-powerguard
 name=PowerGuard (Pacman MT6886)
-version=v2.1
-versionCode=210
+version=v2.2
+versionCode=220
 author=polymath
-description=PowerGuard v2.1 for Nothing Phone 2a (MT6886): Native C daemon, WriteCache kernel safety, 80% battery protection + full-cycle override, KernelSU interactive action trigger, and AOD sleep support.
+description=PowerGuard v2.2 (MT6886): native C daemon, verified writes, 80% battery protection + full-cycle override, thermal guard, verified doze, AOD-aware sleep. Bootstrapping...

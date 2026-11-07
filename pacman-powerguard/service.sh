@@ -16,6 +16,10 @@ chmod 755 "$MODDIR"/*.sh "$MODDIR/bin"/* 2>/dev/null
 save_orig_hw
 save_orig_settings
 
+# Spawn the daemon BEFORE profile application: doze verification may retry for up to 60 s
+# (D-31) and must never delay the hardware loop or the wake/sleep detection.
+nohup "$MODDIR/daemon.sh" </dev/null >/dev/null 2>&1 &
+
 PROFILE=$(cat "$PROFILE_FILE" 2>/dev/null || echo auto)
 if [ "$PROFILE" = "auto" ]; then
     do_apply balanced
@@ -24,5 +28,4 @@ else
     apply_profile "$PROFILE"
 fi
 
-nohup "$MODDIR/daemon.sh" </dev/null >/dev/null 2>&1 &
 log "service done (profile=$PROFILE, daemon spawned)"
