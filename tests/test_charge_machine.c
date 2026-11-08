@@ -119,6 +119,31 @@ static const char *tmpdir(void) {
     return (t && *t) ? t : "/data/data/com.termux/files/usr/tmp";
 }
 
+static void test_soc_plausibility(void) {
+    /* Observed on device: capacity 50 % at 4251 mV while the gauge computed 88 %. */
+    CHECK(cap_voltage_consistent(50, 4251000) == 0, "50% at 4.251V is rejected");
+    CHECK(cap_voltage_consistent(95, 4251000) == 1, "95% at 4.251V is plausible");
+    CHECK(cap_voltage_consistent(88, 4247000) == 1, "88% at 4.247V is plausible");
+    CHECK(cap_voltage_consistent(20, 3700000) == 1, "20% at 3.70V is plausible");
+    CHECK(cap_voltage_consistent(90, 3600000) == 0, "90% at 3.60V is rejected");
+    CHECK(cap_voltage_consistent(5, 3550000) == 1, "5% at 3.55V is plausible");
+    CHECK(cap_voltage_consistent(50, 0) == 1, "no voltage is not a contradiction");
+    CHECK(cap_voltage_consistent(-1, 4200000) == 0, "invalid percentage rejected");
+    CHECK(cap_voltage_consistent(101, 4200000) == 0, "out-of-range percentage rejected");
+}
+
+static void test_charger_presence(void) {
+    /* Measured on device: charging happens with usb/online=0 and primary_chg/online=5. */
+    CHECK(presence_from(0, 5, 0, 0, 0, "Charging") == 1, "primary_chg alone detects the charger");
+    CHECK(presence_from(0, 0, 0, 0, 0, "Charging") == 1, "status=Charging alone detects it");
+    CHECK(presence_from(0, 0, 0, 0, 0, "Full") == 1, "status=Full counts as plugged");
+    CHECK(presence_from(0, 0, 0, 0, 0, "Discharging") == 0, "discharging is not plugged");
+    CHECK(presence_from(1, 0, 0, 0, 0, "Discharging") == 1, "usb online still works where present");
+    CHECK(presence_from(0, 0, 1, 0, 0, "Discharging") == 1, "ac online honoured");
+    CHECK(presence_from(0, 0, 0, 1, 0, "Discharging") == 1, "dc online honoured");
+    CHECK(presence_from(0, 0, 0, 0, 1, "Discharging") == 1, "wireless online honoured");
+}
+
 static void test_thermal_hysteresis(void) {
     ThermalResult r;
 
@@ -228,6 +253,8 @@ int main(void) {
     test_cap_aware_node_assertion();
     test_baseline_validation();
     test_thermal_hysteresis();
+    test_charger_presence();
+    test_soc_plausibility();
     test_instance_lock();
 
     printf("charge-machine: %d checks, %d failures\n", checks, failures);

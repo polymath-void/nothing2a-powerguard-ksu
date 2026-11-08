@@ -15,7 +15,7 @@
 #include <sys/system_properties.h>
 #include <errno.h>
 
-#define PG_VERSION   "v2.5"
+#define PG_VERSION   "v2.6"
 #define DEFAULT_MOD  "/data/adb/modules/pacman-powerguard"
 /* Persistent state lives OUTSIDE the module dir so KSU reinstall/update cannot wipe it (D-27). */
 #define PERSIST_DIR  "/data/adb/pacman-powerguard"
@@ -445,6 +445,19 @@ static int charger_present(void) {
                          read_int(PSY "/dc/online", 0),
                          read_int(PSY "/wireless/online", 0),
                          st);
+}
+
+/* A Li-ion SoC is only believable if it agrees with the pack voltage. Observed failure:
+ * capacity=50% at 4251 mV while the kernel gauge itself computed soc:88.18 / fg_v_soc:88.18.
+ * Acting on such a value would hold or release charging at a nonsense threshold. */
+static int cap_voltage_consistent(int cap, int voltage_uv) {
+    if (cap < 0 || cap > 100) return 0;
+    int mv = voltage_uv / 1000;
+    if (mv <= 0) return 1;                       /* no voltage: nothing to contradict */
+    if (mv >= 4150 && cap < 75) return 0;        /* 4.15 V+ cannot be below ~75 % */
+    if (mv <= 3750 && cap > 55) return 0;        /* 3.75 V- cannot be above ~55 % */
+    if (mv <= 3650 && cap > 25) return 0;        /* 3.65 V- cannot be above ~25 % */
+    return 1;
 }
 
 /* Thermal hysteresis as a pure function. Inputs: battery deci-C, SoC milli-C, previous
@@ -1048,6 +1061,7 @@ static int run_daemon(const char *moddir) {
     int thermal_throttled = 0, thermal_bypass = 0, limit_hold = 0, unplug_ticks = 0;
     int bypass_fail = 0, applied_once = 0, thermal_degraded_logged = 0;
     int hold_ticks = 0, actuator_checked = 0, actuator_ok = 0, last_cap = -1;
+    int cap_suspect = 0, cap_suspect_logged = 0;
     ChargeState previous_state = ST_IDLE;
     int last_throttling = -1;           /* -1 = unknown (first pass) */
     unsigned int tick = 0;
@@ -1086,10 +1100,16 @@ static int run_daemon(const char *moddir) {
         int temp = read_int(PSY "/battery/temp", 0);
         int chg  = charger_present();
         int soc  = read_int("/sys/class/thermal/thermal_zone0/temp", 0);
-        int cap_now = 0;
-        if (read_int_ex(PSY "/battery/capacity", &cap_now)) last_cap = cap_now;
+        int cap_now = 0, volt_uv = read_int(PSY "/battery/voltage_now", 0);
+        if (read_int_ex(PSY "/battery/capacity", &cap_now) &&
+            cap_voltage_consistent(cap_now, volt_uv)) {
+            last_cap = cap_now;
+            cap_suspect = 0;
+        } else if (read_int_ex(PSY "/battery/capacity", &cap_now)) {
+            cap_suspect = 1;
+        }
         int cap = (last_cap >= 0) ? last_cap : 0;
-        int cap_known = (last_cap >= 0);
+        int cap_known = (last_cap >= 0) && !cap_suspect;
 
         /* Multi-Zone Thermal Hysteresis:
          * Battery: Trip >= 43.0C (430 deci-C), Clear <= 39.5C (395 deci-C)
@@ -1226,6 +1246,16 @@ static int run_daemon(const char *moddir) {
         }
 
         if (!applied_once) { mark_applied(); applied_once = 1; }
+        if (cap_suspect && !cap_suspect_logged) {
+            cap_suspect_logged = 1;
+            snprintf(logmsg, sizeof(logmsg),
+                     "soc: gauge inconsistent (capacity=%d%% voltage=%dmV) — limit inactive until plausible",
+                     cap_now, volt_uv / 1000);
+            daemon_log(logmsg);
+        } else if (!cap_suspect && cap_suspect_logged) {
+            cap_suspect_logged = 0;
+            daemon_log("soc: gauge consistent again, limit active");
+        }
 
         /* State-scoped control (D1/M15): on leaving a throttling profile, release the contested
          * nodes once, using the values captured in the baseline. No re-assertion afterwards. */
