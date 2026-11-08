@@ -15,7 +15,7 @@
 #include <sys/system_properties.h>
 #include <errno.h>
 
-#define PG_VERSION   "v2.6"
+#define PG_VERSION   "v2.7"
 #define DEFAULT_MOD  "/data/adb/modules/pacman-powerguard"
 /* Persistent state lives OUTSIDE the module dir so KSU reinstall/update cannot wipe it (D-27). */
 #define PERSIST_DIR  "/data/adb/pacman-powerguard"
@@ -737,17 +737,20 @@ static void daemon_log(const char *msg) {
 
 /* ---------- charge policy ---------- */
 
-typedef struct { int on, limit, resume; } ChargeCfg;
+typedef struct { int on, limit, resume, actuator_disable; } ChargeCfg;
 
 /* charge.conf: "<on|off> <limit> <resume>", e.g. "on 80 75". Missing file = on 80 75. */
 static void read_charge_cfg(ChargeCfg *c) {
-    c->on = 1; c->limit = 80; c->resume = 75;
-    char buf[64], st[8] = "on";
+    c->on = 1; c->limit = 80; c->resume = 75; c->actuator_disable = 0;
+    char buf[96], st[8] = "on", act[24] = "";
     int l = 80, r = 75;
     if (safe_read(CHARGE_CONF, buf, sizeof(buf)) != 0) return;
-    int k = sscanf(buf, "%7s %d %d", st, &l, &r);
+    int k = sscanf(buf, "%7s %d %d %23s", st, &l, &r, act);
     if (k >= 1) c->on = (strcmp(st, "off") != 0);
-    if (k == 3 && l >= 50 && l <= 100 && r >= 40 && r < l) { c->limit = l; c->resume = r; }
+    if (k >= 3 && l >= 50 && l <= 100 && r >= 40 && r < l) { c->limit = l; c->resume = r; }
+    /* Writing battery/disable is OPT-IN only: measured to be a no-op for charging AND to
+     * corrupt the published SoC on this firmware (capacity 50%% at 4.25 V). */
+    c->actuator_disable = (k >= 4 && strcmp(act, "actuator=disable") == 0);
 }
 
 /* ---------- KSU manager status line (module.prop description) ---------- */
@@ -1063,6 +1066,7 @@ static int run_daemon(const char *moddir) {
     int bypass_fail = 0, applied_once = 0, thermal_degraded_logged = 0;
     int hold_ticks = 0, actuator_checked = 0, actuator_ok = 0, last_cap = -1;
     int cap_suspect = 0, cap_suspect_logged = 0, soc_suspect_ticks = 0, soc_resets = 0;
+    int advisory_logged = 0;
     time_t last_soc_reset = 0;
     ChargeState previous_state = ST_IDLE;
     int last_throttling = -1;           /* -1 = unknown (first pass) */
@@ -1187,7 +1191,17 @@ static int run_daemon(const char *moddir) {
         /* Actuator verification: with bypass held, charging must actually stop. Measured on this
          * firmware, `battery/disable=1` is accepted but ignored under USB-PD PPS — so the module
          * proves it instead of claiming it. */
-        if (want_bypass) {
+        if (!cc.actuator_disable) {
+            /* Advisory mode (default): compute the state, touch nothing. */
+            if ((state == ST_HOLD || state == ST_THERMAL_BYPASS) && !advisory_logged) {
+                advisory_logged = 1;
+                snprintf(logmsg, sizeof(logmsg),
+                         "charge: %s requested but actuator writes are disabled (advisory) — battery/disable untouched",
+                         charge_state_name(state));
+                daemon_log(logmsg);
+            }
+            bypass_fail = 0;
+        } else if (want_bypass) {
             if (hold_ticks < 1000) hold_ticks++;
             if (!actuator_checked && hold_ticks >= 5) {
                 char ast[32] = "";
@@ -1211,7 +1225,7 @@ static int run_daemon(const char *moddir) {
             actuator_ok = 0;
         }
 
-        if (apply_charge_bypass(want_bypass ? "1" : "0") != 0) {
+        if (cc.actuator_disable && apply_charge_bypass(want_bypass ? "1" : "0") != 0) {
             if (!bypass_fail) {
                 bypass_fail = 1;
                 snprintf(logmsg, sizeof(logmsg),
@@ -1341,6 +1355,8 @@ static void print_baseline_state(void) {
 /* Actuator verdict written by the daemon after verifying that charging actually stopped. */
 static void print_actuator_state(void) {
     char buf[96] = "";
+    ChargeCfg cc; read_charge_cfg(&cc);
+    if (!cc.actuator_disable) { printf("actuator=disabled(advisory,no-write)"); return; }
     if (safe_read(PG_ACTUATOR_STATE, buf, sizeof(buf)) != 0) { printf("actuator=unproven"); return; }
     if (strncmp(buf, "verified", 8) == 0) printf("actuator=verified(%s)", buf);
     else printf("actuator=INEFFECTIVE(%s)", buf);

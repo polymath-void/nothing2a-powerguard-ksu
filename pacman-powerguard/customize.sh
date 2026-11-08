@@ -18,4 +18,4 @@ fi
 
 mkdir -p /data/adb/pacman-powerguard "$MODPATH/state" "$MODPATH/logs" "$MODPATH/bin"
 [ -f "/data/adb/pacman-powerguard/profile" ] || echo auto > "/data/adb/pacman-powerguard/profile"
-[ -f "/data/adb/pacman-powerguard/charge.conf" ] || echo "on 80 75" > "/data/adb/pacman-powerguard/charge.conf"
+[ -f "/data/adb/pacman-powerguard/charge.conf" ] || echo "on 80 75 actuator=none" > "/data/adb/pacman-powerguard/charge.conf"
