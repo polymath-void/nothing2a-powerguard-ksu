@@ -1,48 +1,119 @@
-# ARCHITECTURE — PowerGuard Core (v2.1)
+# ARCHITECTURE — PowerGuard (v2.3.1)
 
 Device binding: Nothing Phone 2a `Pacman`/A142 · MT6886 Dimensity 7200 Pro ·
-Android 16 (SDK 36) · KernelSU (uid 0, `u:r:ksu:s0`) · A/B slot `_a` ·
-bootloader unlocked (vboot orange).
+Android 16 (SDK 36) · kernel `5.15.189-android13-8` · KernelSU (uid 0, `u:r:ksu:s0`) ·
+A/B slot `_a` · bootloader unlocked.
 
-## Design Principles (v2.1)
-1. **Pure Native C Daemon (`pg_ctl daemon`)**: The runtime loop is fully self-contained in compiled C. All wake/sleep and charging state transitions execute via direct atomic `open`/`write` kernel sysfs calls (< 40µs latency). **Zero Java VM (`app_process`) spawns on lock/unlock**, eradicating system-server lock contention and 27-second wake lag.
-2. **Kernel OPP WriteCache Safety with Drift Re-Assertion**: MediaTek's `mtk-cpufreq-hw` limits steady-state OPP ceilings dynamically (e.g. 1.9 GHz on Little cores, 2.3 GHz on Big cores). `WriteCache` tracks both attempted value and kernel readback: identical readbacks (hardware clamps) are skipped; external overrides (PowerHAL drift) are detected and re-asserted.
-3. **Display & Brightness Sovereignty**: PowerGuard NEVER modifies `screen_brightness_mode`. Adaptive brightness is preserved continuously across all profiles and boot states, preventing ambient lux recalibration jitter.
-4. **Always-On Display (AOD) Awareness**: Sub-50ns property read (`debug.tracing.screen_state`): `STATE_ON` (2) triggers interactive awake; `STATE_DOZE` (3) / `STATE_DOZE_SUSPEND` (4) / `STATE_OFF` (1) enter low-power sleep mode with hardware backlight/DPMS fallback.
-5. **Smart Battery Protection & Immediate Charge Cycle**: Default 80% ceiling with 75% resume threshold prevents battery chemical wear during overnight charging. If an immediate 100% full charge is needed, a one-shot override (`charge_full`) charges all the way to 100% and automatically resets once unplugged.
-6. **KernelSU Interactive Action Cockpit**: `action.sh` delegates to native C (`pg_ctl action`), providing a live system telemetry dashboard and interactive STDIN polling menu (advance profile, toggle full charge, toggle charge limit, run drift audit) with a 3.5s timeout that never hangs non-interactive shells.
-7. **Persistent State Independence**: Hardware baselines and preferences reside at `/data/adb/pacman-powerguard/` outside `$MODDIR`, ensuring module updates or reinstalls never wipe stock baselines.
-8. **Universal Multi-Zone Thermal Hysteresis**: Thermal guard (Battery >= 43.0°C / SoC >= 70.0°C) and automated charge bypass run in ALL modes, and automatically clear bypass on startup.
-9. **Zero Dynamic Swapoff**: Memory topology remains static during profile switching, preserving the `/dev/block/loop44` writeback device and eliminating OOM freeze vectors.
+> Every performance number in this document is **measured on the device** (root) and is
+> reproducible with the command shown. Numbers without a command behind them were removed
+> in v2.3.1 — the previous revision claimed "< 40 μs transitions" and "1 ms surge", both of
+> which were 800× off and unmeasurable respectively.
 
-## Components & Lifecycle
+## Measured facts this design is built on
+
+| Fact | Value | How measured |
+|---|---|---|
+| Screen-state property `debug.tracing.screen_state` | `2` when awake; **absent between transitions** | `getprop` (root). Unprivileged readers see nothing → the fallback chain is mandatory |
+| SoC die sensor | `thermal_zone0` = `soc_max`, milli-°C | `cat /sys/class/thermal/thermal_zone0/{type,temp}` |
+| Battery temperature unit | **deci-°C** (`390` = 39.0 °C) | `cat /sys/class/power_supply/battery/temp` |
+| Charger node | `usb/online` only (no `ac`, no `dc` on this device) | `ls /sys/class/power_supply/` |
+| CPU cap ceiling | kernel clamps writes to 1.2–1.7 GHz (little) / 1.4–2.2 GHz (big), varying with thermal budget | write `2000000` → read back a lower value |
+| Contested nodes (awake) | `sugov_ext/*` reverted ≤4 s, `/dev/cpuset/*` ≤2 s by vendor perf HAL / `system_server` | 30 s sampling at 2 s |
+| Contested nodes (asleep) | both families **hold ≥30 s** | 30 s sampling, screen off |
+| Transition cost | `apply_hw` = **32.4 ms** end-to-end (16 nodes, no ART VM) | `time pg_ctl apply_hw balanced` |
+| Daemon cost | **0.3 % of one core**, RSS 2.8 MB | `/proc/<pid>/stat` delta over 10 s |
+| `device_config` writes | work when applied after `system_server` settles; fail silently 3 s after boot | `put`/`get`/`delete` on `device_idle` |
+
+## Design principles
+
+1. **Pure native C daemon.** The runtime loop is self-contained C: wake/sleep, thermal,
+   charge policy. No `settings`/`device_config`/`app_process` on any transition — measured
+   0.3 % of one core and 2.8 MB RSS.
+2. **State-scoped control (v2.3).** Nodes owned by the vendor (sugov rate limits) or by
+   `system_server` (cpusets) are written **only in the throttling profiles** (`sleep`,
+   `battery`) where they provably hold, and are **released once** on exit to `balanced`/
+   `performance` using the values captured in the baseline. They are never re-asserted while
+   awake — that was the v2.1 write-fight.
+3. **Cap-aware verification.** For `scaling_max_freq` the assertion is "cap honored"
+   (`live <= want`), because the kernel OPP clamp legitimately lowers it. Everything else
+   requires exact equality. There is no permanent false `DIFF`.
+4. **Verified writes.** `write_if_diff()` returns applied/failed/skipped, and
+   `apply_charge_bypass()` confirms by readback. The daemon never logs "engaged"/"released"
+   for a write it did not observe landing.
+5. **Shutdown contract.** `SIGTERM|SIGINT|SIGHUP` release `battery/disable` (verified),
+   unlink the pidfile and log. Verified: hold → `kill -TERM` → `disable=0`.
+6. **Baseline integrity.** The hardware baseline is captured atomically, only during the
+   window before PowerGuard mutates anything, and is refused when it already contains
+   PowerGuard's own sugov values (the only unambiguous poison signal — the platform itself
+   alternates `cpuset` between `0-2` and `0-3`). An incomplete or poisoned file arms a
+   re-capture on the next clean boot.
+7. **Doze with verification.** `device_idle` keys are applied, read back, retried 12×5 s and
+   cached only on success, scoped to the current `boot_id`. Result is surfaced as `doze=` in
+   `pg_ctl status`.
+8. **Display sovereignty.** `screen_brightness_mode` is never written. Adaptive brightness is
+   the user's.
+9. **AOD-aware wake detection.** `debug.tracing.screen_state`: `STATE_ON (2)` = interactive;
+   `STATE_DOZE (3)` / `STATE_DOZE_SUSPEND (4)` / `STATE_OFF (1)` = sleep. The property is
+   transient, so backlight → DPMS fallbacks follow, and the chosen source is reported as
+   `src=` in `status`.
+10. **Universal thermal guard.** Battery ≥ 43.0 °C or SoC ≥ 70.0 °C trips (clear at
+   39.5 / 56.0 °C), evaluated in **every** mode; charge bypass is released on clear and on
+    daemon start.
+11. **No dynamic memory mutation.** No `swapoff`, no zRAM resizing in any loop.
+12. **Persistent state outside `$MODDIR`** at `/data/adb/pacman-powerguard/`, so a module
+    update cannot wipe the baseline.
+
+## Charge policy state machine (v2.3)
 
 ```
-KSU install      customize.sh        perms, default profile=auto, sets 0755 bin/pg_ctl
-boot (early)     post-fs-data.sh     save_orig_hw FIRST → apply_io(512) + apply_vm
-                                     (no settings calls: system_server not running)
-boot (late)      service.sh          wait sys.boot_completed → save_orig_settings
-                                     → apply active profile → spawn daemon.sh (nohup)
-daemon launcher  daemon.sh           exec "$BIN" daemon "$MODDIR" (hands off to pure C)
-core daemon      bin/pg_ctl          Native C Bionic ELF:
-                                     - 50ns screen probe via debug.tracing.screen_state + backlight fallback
-                                     - Sub-40µs sysfs mutations with WriteCache
-                                     - Multi-zone thermal hysteresis + charge bypass
-                                     - Smart 80% battery protection + full-cycle override
-user / action    action.sh           exec "$BIN" action (interactive cockpit & menu)
-uninstall        uninstall.sh        kill daemon PID → deferred restore_settings on boot → rm state
-common.sh        common.sh           core logic + cached settings writes + fallback handlers
-persistent state /data/adb/pacman-powerguard: profile, orig.conf, doze.orig, charge.conf, charge_full
+IDLE            charging allowed (or discharged below resume)
+HOLD            limit reached while plugged: battery/disable=1 until cap <= resume
+FULL_OVERRIDE   one-shot 100 % charge: bypass released, ends on
+                cap>=99 | status=Full | 6 h age | 3 unplugged ticks | discharged to resume
+THERMAL_BYPASS  guard tripped while plugged (outranks the other two)
+
+INVARIANT (asserted after every verified write):
+    battery/disable == 1   <=>   state in {HOLD, THERMAL_BYPASS}
 ```
 
-## Auto Mode State Machine (pg_ctl daemon)
+`charge_decide()` and `override_expiry_reason()` are pure functions with no filesystem or
+global state, covered by `tests/test_charge_machine.c` — 439 checks including 429 combinations
+proving an unplugged device never enters HOLD or THERMAL_BYPASS.
+
+## Components & lifecycle
 
 ```
-priority:  thermal guard: trip (batt >= 430 | soc >= 70000) → battery (holds until batt <= 395 & soc <= 56000)
-           charge limit: cap >= 80% & plugged               → bypass (holds until cap <= 75%, bypassed by full-charge)
-           usb/online == 1                                  → performance (uncapped burst)
-           is_screen_awake() == 0                           → sleep (1.2GHz / 1.4GHz caps, cpuset 0-1, 692MHz GPU)
-           otherwise                                        → balanced (full 2.0/2.8GHz headroom, 1ms sugov, 905MHz GPU)
-manual:    profile != "auto" → daemon profile mutations stand down (thermal guard & charge limits remain active)
-drift:     every 300th tick (600s) heals hardware profile idempotently through WriteCache
+KSU install      customize.sh        perms, default profile=auto, 0755 bin/pg_ctl
+boot (early)     post-fs-data.sh     save_orig_hw first; io/vm applied ONLY once a validated
+                                     baseline exists (never mutate before capture)
+boot (late)      service.sh          wait sys.boot_completed → save_orig_hw (retry) →
+                                     save_orig_settings → spawn daemon → apply profile
+                                     (daemon first so a 60 s doze retry cannot delay the loop)
+daemon launcher  daemon.sh           exec bin/pg_ctl daemon "$MODDIR"
+core daemon      bin/pg_ctl daemon   screen probe → thermal → charge state machine →
+                                     state-scoped profile apply → publish status
+user / action    action.sh           exec bin/pg_ctl action (cockpit, 3.5 s stdin timeout)
+uninstall        uninstall.sh        stop daemon → verified restore (5×10 s) → delete state
+                                     only after verification
+common.sh        common.sh           framework keys, doze (verified), baseline, fallbacks
 ```
+
+## Auto-mode state machine
+
+```
+priority:  thermal trip (batt>=430 | soc>=70000) → battery  [holds until batt<=395 & soc<=56000]
+           screen off/AOD                        → sleep     [1200000/1400000, cpuset 0-1/0-2]
+           usb/online == 1                       → performance
+           otherwise                              → balanced
+manual:    profile != "auto" → daemon stops driving profiles; thermal + charge still active
+heal:      every 300 ticks (~10 min) re-assert caps/GPU only — contested nodes are never
+           re-asserted while awake
+release:   on entering a caps-only profile from a throttling one, the 6 contested nodes are
+           restored once from the baseline (poisoned values sanitized)
+```
+
+## Node contract
+
+`build_nodes()` emits **16** nodes for `sleep`/`battery` and **10** for
+`balanced`/`performance` (fast sets 9 / 3): sugov rate limits ×4 and cpusets ×2 exist only in
+the throttling profiles; CPU caps ×2, GPU ×1, read-ahead ×3 and VM ×4 exist in all.

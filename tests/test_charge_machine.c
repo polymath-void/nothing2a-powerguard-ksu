@@ -114,6 +114,42 @@ static void test_override_expiry(void) {
     CHECK(override_expiry_reason(97, 0, 10, 1, 75, 5) == NULL, "plugged overrides unplug counter");
 }
 
+static const char *tmpdir(void) {
+    const char *t = getenv("TMPDIR");
+    return (t && *t) ? t : "/data/data/com.termux/files/usr/tmp";
+}
+
+static void write_file(const char *path, const char *content) {
+    FILE *f = fopen(path, "w");
+    if (!f) { failures++; printf("FAIL cannot write %s\n", path); return; }
+    fputs(content, f);
+    fclose(f);
+}
+
+/* Baseline validation: the poison set must catch PowerGuard's own sugov values but must NOT
+ * reject the platform's own cpuset values (0-2/0-3 are used by system_server itself). */
+static void test_baseline_validation(void) {
+    char p[256], missing[64];
+    snprintf(p, sizeof(p), "%s/pg_baseline_test.conf", tmpdir());
+
+    write_file(p, "cpu_up=1000\ncpu_down=1000\ncpuset_bg=0-2\ncpuset_sysbg=0-3\ncpu_max_p0=2000000\n");
+    CHECK(snapshot_is_sane(p, missing, sizeof(missing)) == 1, "complete capture is sane");
+    CHECK(snapshot_looks_poisoned(p) == 0, "platform cpuset 0-2 is NOT poisoning");
+
+    write_file(p, "gpu_up=1010000\ncpuset_bg=0-2\n");
+    CHECK(snapshot_is_sane(p, missing, sizeof(missing)) == 0, "missing cpu_up is rejected");
+    CHECK(strstr(missing, "cpu_up=") != NULL, "rejection names the missing key");
+
+    write_file(p, "cpu_up=1000\ncpu_down=4000\n");
+    CHECK(snapshot_is_sane(p, missing, sizeof(missing)) == 1, "tuned capture is structurally sane");
+    CHECK(snapshot_looks_poisoned(p) == 1, "cpu_down=4000 is detected as poisoning");
+
+    write_file(p, "cpu_up=25000\ncpu_down=500\n");
+    CHECK(snapshot_looks_poisoned(p) == 1, "sleep rate limits are detected as poisoning");
+
+    remove(p);
+}
+
 static void test_cap_aware_node_assertion(void) {
     const char *cap = "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq";
     CHECK(node_ok(cap, "2000000", "2000000") == 1, "cap equal passes");
@@ -133,6 +169,7 @@ int main(void) {
     test_thermal();
     test_override_expiry();
     test_cap_aware_node_assertion();
+    test_baseline_validation();
 
     printf("charge-machine: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

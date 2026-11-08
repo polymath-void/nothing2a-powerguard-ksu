@@ -1,6 +1,6 @@
 id=pacman-powerguard
 name=PowerGuard (Pacman MT6886)
-version=v2.3
-versionCode=230
+version=v2.3.1
+versionCode=231
 author=polymath
 description=PowerGuard v2.3 (MT6886): charge state machine (IDLE/HOLD/FULL_OVERRIDE/THERMAL_BYPASS), state-scoped CPU control, verified writes, 80% battery protection, verified doze, AOD-aware sleep.

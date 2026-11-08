@@ -137,6 +137,15 @@ doze_val() {
 # The native path validates the capture (cpu_up/cpu_down present, no tuned values) and only then
 # commits it atomically; the marker is touched ONLY on success so a too-early boot retries later.
 save_orig_hw() {
+    # Structural capture-window guard (D-32): a capture is only trustworthy before PowerGuard
+    # has applied anything this boot. The daemon records the boot_id when it first applies.
+    local boot_id
+    boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+    if [ -n "$boot_id" ] && [ -f "$PERSIST_DIR/.applied_boot" ] \
+       && [ "$(cat "$PERSIST_DIR/.applied_boot" 2>/dev/null)" = "$boot_id" ]; then
+        log "baseline: refused (PowerGuard already applied this boot; capture window closed)"
+        return 1
+    fi
     if [ -f "$PERSIST_DIR/.hw_saved" ]; then
         # Migration (D-32): an incomplete or already-tuned baseline is worthless — the marker
         # is dropped so the next clean boot re-captures. Cheap: no daemon/config involvement.

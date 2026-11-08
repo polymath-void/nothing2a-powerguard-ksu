@@ -14,7 +14,7 @@
 #include <sys/system_properties.h>
 #include <errno.h>
 
-#define PG_VERSION   "v2.3"
+#define PG_VERSION   "v2.3.1"
 #define DEFAULT_MOD  "/data/adb/modules/pacman-powerguard"
 /* Persistent state lives OUTSIDE the module dir so KSU reinstall/update cannot wipe it (D-27). */
 #define PERSIST_DIR  "/data/adb/pacman-powerguard"
@@ -466,17 +466,28 @@ static void daemon_log(const char *msg);
  *  - must not contain a value that equals a tuned profile value (cpuset_bg=0-2), which is how
  *    the live device's baseline got poisoned
  */
-static int snapshot_is_sane(const char *path) {
+static int snapshot_is_sane(const char *path, char *missing, size_t mn) {
     FILE *f = fopen(path, "r");
-    if (!f) return 0;
+    if (!f) { if (mn) copy_str(missing, mn, "unreadable"); return 0; }
     char buf[8192];
     size_t n = fread(buf, 1, sizeof(buf) - 1, f);
     buf[n] = '\0';
     fclose(f);
-    if (!strstr(buf, "cpu_up=")) return 0;
-    if (!strstr(buf, "cpu_down=")) return 0;
-    if (!strstr(buf, "cpu_max_p0=")) return 0;
-    return 1;
+    if (mn) missing[0] = '\0';
+    /* cpu_up/cpu_down are the two nodes that prove the capture happened before PowerGuard
+     * mutated anything; cpuinfo_max_freq has a documented fallback in restore_all. */
+    static const char *need[] = { "cpu_up=", "cpu_down=" };
+    int ok = 1;
+    for (size_t i = 0; i < sizeof(need) / sizeof(need[0]); i++) {
+        if (!strstr(buf, need[i])) {
+            ok = 0;
+            if (mn) {
+                size_t l = strlen(missing);
+                snprintf(missing + l, mn - l, "%s%s", l ? "," : "", need[i]);
+            }
+        }
+    }
+    return ok;
 }
 
 /* Reject a capture that already contains one of PowerGuard's own tuned values.
@@ -492,8 +503,9 @@ static int snapshot_looks_poisoned(const char *path) {
     fclose(f);
 
     static const char *pats[] = {
-        "cpuset_bg=0-1", "cpuset_bg=0-2",
-        "cpuset_sysbg=0-2", "cpuset_sysbg=0-3",
+        /* Only sugov rate limits are unambiguous: stock is 1000/1000 (verified), and no
+         * caps-only profile writes them. Cpuset values are NOT evidence — the platform
+         * itself alternates background/cpus between 0-2 and 0-3 (measured). */
         "cpu_up=25000", "cpu_up=20000", "cpu_up=500",
         "cpu_down=500", "cpu_down=20000", "cpu_down=4000",
     };
@@ -552,9 +564,13 @@ static int snapshot_hw(const char *orig_file) {
     if (flushed) fsync(fileno(fp));
     fclose(fp);
 
-    if (!flushed || !snapshot_is_sane(tmp)) {
+    char missing[64];
+    if (!flushed || !snapshot_is_sane(tmp, missing, sizeof(missing))) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "baseline: rejected (missing: %s) — capture too early",
+                 missing[0] ? missing : "write failed");
         unlink(tmp);
-        daemon_log("baseline: rejected (incomplete snapshot, sensors not ready)");
+        daemon_log(msg);
         return 1;
     }
     if (snapshot_looks_poisoned(tmp)) {
@@ -876,6 +892,23 @@ static int cmd_action(int argc, char **argv, const char *moddir) {
     return cycle_profile();
 }
 
+/* Boot identity + "already applied" marker: closes the baseline capture window (D-32). */
+static char g_boot_id[64];
+
+static void read_boot_id(void) {
+    if (safe_read("/proc/sys/kernel/random/boot_id", g_boot_id, sizeof(g_boot_id)) != 0) {
+        g_boot_id[0] = '\0';
+    }
+}
+
+static void mark_applied(void) {
+    if (!g_boot_id[0]) return;
+    FILE *f = fopen(PERSIST_DIR "/.applied_boot", "w");
+    if (!f) return;
+    fprintf(f, "%s\n", g_boot_id);
+    fclose(f);
+}
+
 static void on_stop_signal(int sig) {
     (void)sig;
     g_stop = 1;         /* handler is async-signal-safe: flag only, no stdio */
@@ -895,6 +928,8 @@ static int run_daemon(const char *moddir) {
     char pidfile[256], rtfile[256], logmsg[256];
     snprintf(pidfile, sizeof(pidfile), "%s/state/daemon.pid", moddir);
     snprintf(rtfile, sizeof(rtfile), "%s/state/runtime", moddir);
+
+    read_boot_id();
 
     signal(SIGTERM, on_stop_signal);
     signal(SIGINT,  on_stop_signal);
@@ -933,7 +968,7 @@ static int run_daemon(const char *moddir) {
     char last_eff[32] = "";
     char last_key[128] = "";
     int thermal_throttled = 0, thermal_bypass = 0, limit_hold = 0, unplug_ticks = 0;
-    int bypass_fail = 0;
+    int bypass_fail = 0, applied_once = 0;
     ChargeState previous_state = ST_IDLE;
     int last_throttling = -1;           /* -1 = unknown (first pass) */
     unsigned int tick = 0;
@@ -1079,6 +1114,8 @@ static int run_daemon(const char *moddir) {
                 apply_hw_profile(eff, 1, NULL);
             }
         }
+
+        if (!applied_once) { mark_applied(); applied_once = 1; }
 
         /* State-scoped control (D1/M15): on leaving a throttling profile, release the contested
          * nodes once, using the values captured in the baseline. No re-assertion afterwards. */
