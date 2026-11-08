@@ -1,6 +1,6 @@
 id=pacman-powerguard
 name=PowerGuard (Pacman MT6886)
-version=v2.8
-versionCode=280
+version=v3.0
+versionCode=300
 author=polymath
-description=PowerGuard v2.8 (MT6886): native C daemon — state-scoped CPU/GPU/IO/VM control, thermal guard with degraded fail-safe, verified doze, AOD sleep. Zero background writes to fuel gauge or charge disable.
+description=PowerGuard v3.0 (MT6886): Pure battery savings — state-scoped CPU/GPU/cpuset/Doze/sleep profiles, thermal CPU/GPU throttling. Zero charging or fuel-gauge mutations. Factory battery configs untouched.

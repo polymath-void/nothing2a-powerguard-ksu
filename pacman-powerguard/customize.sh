@@ -1,10 +1,10 @@
 #!/system/bin/sh
-# PowerGuard install script (v2.4)
+# PowerGuard install script (v3.0)
 
-ui_print "- PowerGuard v2.4 for Pacman (MT6886 / Dimensity 7200 Pro)"
+ui_print "- PowerGuard v3.0 for Pacman (MT6886 / Dimensity 7200 Pro)"
+ui_print "- Pure battery savings: state-scoped CPU/GPU/cpuset/Doze/sleep profiles"
 ui_print "- Native C daemon: zero Java VM spawns on wake/sleep; verified sysfs writes"
-ui_print "- Charge state machine: IDLE/HOLD/FULL_OVERRIDE/THERMAL_BYPASS + invariant checks"
-ui_print "- State-scoped CPU control; flock single instance; degraded-thermal fail-safe"
+ui_print "- Multi-zone thermal throttling for CPU/GPU; zero charging/fuel-gauge mutations"
 ui_print "- Protection: Zero auto-brightness clobbering, persistent stock snapshots"
 ui_print "- Default: AUTO mode (charging->perf, screen off/AOD->sleep, awake->balanced)"
 
@@ -18,4 +18,3 @@ fi
 
 mkdir -p /data/adb/pacman-powerguard "$MODPATH/state" "$MODPATH/logs" "$MODPATH/bin"
 [ -f "/data/adb/pacman-powerguard/profile" ] || echo auto > "/data/adb/pacman-powerguard/profile"
-[ -f "/data/adb/pacman-powerguard/charge.conf" ] || echo "on 80 75 actuator=none" > "/data/adb/pacman-powerguard/charge.conf"

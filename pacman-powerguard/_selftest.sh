@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# PowerGuard v2.4 — read-only self-test / health check (D-39 rewrite)
+# PowerGuard v3.0 — read-only self-test / health check (D-39 rewrite)
 #
 # Design rules for this file:
 #   * It NEVER mutates state: no settings put, no device_config put, no sysfs write,
@@ -21,14 +21,14 @@ pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1${2:+ ($2)}"; FAIL=$((FAIL + 1)); }
 warn() { echo "WARN $1${2:+ ($2)}"; WARN=$((WARN + 1)); }
 
-echo "=== PowerGuard v2.4 self-test (read-only) ==="
+echo "=== PowerGuard v3.0 self-test (read-only) ==="
 
 # ---- 1. binary ---------------------------------------------------------------
 if [ -x "$BIN" ]; then
     pass "binary executable"
     ver=$("$BIN" status "$MODDIR" 2>/dev/null | head -1)
     case "$ver" in
-        *v2.4*) pass "version reported: $ver" ;;
+        *v3.0*) pass "version reported: $ver" ;;
         *) fail "version mismatch" "$ver" ;;
     esac
 else
@@ -51,7 +51,7 @@ fi
 RT="$MODDIR/state/runtime"
 if [ -s "$RT" ]; then
     pass "runtime state published"
-    grep -q "bypass=" "$RT" && pass "runtime carries bypass flag" || fail "runtime missing bypass flag"
+    grep -q "eff=" "$RT" && pass "runtime carries effective profile" || fail "runtime missing eff profile"
 else
     fail "runtime state missing"
 fi

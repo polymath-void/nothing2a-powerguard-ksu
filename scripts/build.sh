@@ -27,7 +27,7 @@ if [ -d "$ROOT_DIR/tests" ]; then
     python3 -m unittest discover -s "$ROOT_DIR/tests" -v
 fi
 
-echo "[3b/4] Charge state machine + cap assertion unit tests..."
+echo "[3b/4] Engine logic + thermal hysteresis + cap assertion unit tests..."
 TESTS_BIN="$ROOT_DIR/tests/.test_charge_machine"
 clang -O1 -Wall -Wextra -Werror -Wno-unused-function \
     -I "$MOD_DIR/src" "$ROOT_DIR/tests/test_charge_machine.c" -o "$TESTS_BIN"

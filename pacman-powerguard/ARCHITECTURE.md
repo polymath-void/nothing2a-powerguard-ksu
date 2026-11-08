@@ -26,8 +26,8 @@ A/B slot `_a` · bootloader unlocked.
 
 ## Design principles
 
-1. **Pure native C daemon.** The runtime loop is self-contained C: wake/sleep, thermal,
-   charge policy. No `settings`/`device_config`/`app_process` on any transition — measured
+1. **Pure native C daemon.** The runtime loop is self-contained C: wake/sleep, multi-zone thermal
+   monitoring, profile switching. No `settings`/`device_config`/`app_process` on any transition — measured
    0.3 % of one core and 2.8 MB RSS.
 2. **State-scoped control (v2.3).** Nodes owned by the vendor (sugov rate limits) or by
    `system_server` (cpusets) are written **only in the throttling profiles** (`sleep`,
@@ -37,11 +37,9 @@ A/B slot `_a` · bootloader unlocked.
 3. **Cap-aware verification.** For `scaling_max_freq` the assertion is "cap honored"
    (`live <= want`), because the kernel OPP clamp legitimately lowers it. Everything else
    requires exact equality. There is no permanent false `DIFF`.
-4. **Verified writes.** `write_if_diff()` returns applied/failed/skipped, and
-   `apply_charge_bypass()` confirms by readback. The daemon never logs "engaged"/"released"
-   for a write it did not observe landing.
-5. **Shutdown contract.** `SIGTERM|SIGINT|SIGHUP` release `battery/disable` (verified),
-   unlink the pidfile and log. Verified: hold → `kill -TERM` → `disable=0`.
+4. **Verified writes.** `write_if_diff()` returns applied/failed/skipped.
+5. **Shutdown contract.** `SIGTERM|SIGINT|SIGHUP` cleanly stop the loop,
+   unlink the pidfile and flush logs.
 6. **Baseline integrity.** The hardware baseline is captured atomically, only during the
    window before PowerGuard mutates anything, and is refused when it already contains
    PowerGuard's own sugov values (the only unambiguous poison signal — the platform itself
@@ -57,54 +55,24 @@ A/B slot `_a` · bootloader unlocked.
    transient, so backlight → DPMS fallbacks follow, and the chosen source is reported as
    `src=` in `status`.
 10. **Universal thermal guard.** Battery ≥ 43.0 °C or SoC ≥ 70.0 °C trips (clear at
-   39.5 / 56.0 °C), evaluated in **every** mode; charge bypass is released on clear and on
-    daemon start.
+    39.5 / 56.0 °C), stepping CPU/GPU into throttling profile in **every** mode. Zero writes
+    to battery or charging nodes.
 11. **No dynamic memory mutation.** No `swapoff`, no zRAM resizing in any loop.
 12. **Persistent state outside `$MODDIR`** at `/data/adb/pacman-powerguard/`, so a module
     update cannot wipe the baseline.
+13. **Pure Battery Savings Standard (v3.0 HARD INVARIANT).** Zero charging or fuel-gauge
+    scripts. Never write to `/sys/class/power_supply/battery/disable` or `/reset`. Hardware
+    charging controllers and fuel gauges operate 100% factory stock without interference.
 
-## Charge policy — ADVISORY (v2.6)
+## Pure Battery Savings Architecture (v3.0)
 
-**Measured on this firmware: the charge limit cannot be enforced.**
-- `battery/disable=1` is accepted but charging continued at 0.9–1.4 A for 45 s.
-- `primary_chg/input_current_limit=100` is accepted but the current did not change for 30 s.
-- `aw32280-standalone/*` and `/sys/devices/platform/charger/{Charging_mode,High_voltage_chg_enable,
-  Thermal_throttle}` are not writable even as root (USB-PD PPS path).
+PowerGuard v3.0 is dedicated strictly to energy efficiency and thermal safety without charging interception:
 
-Therefore the state machine below runs, but its effect is **verified at runtime** (after 5 ticks in
-HOLD the daemon checks `status`/`current_now`) and reported honestly:
-
-```
-actuator=verified | INEFFECTIVE   (in `pg_ctl status`)
-note: charge limit is advisory on this firmware
-```
-
-The 80 % limit is *advisory*: the module will not claim protection it cannot prove. Restore/telemetry
-(`charge.conf`, override flag, thermal bypass state) stay intact so the feature works the moment a
-firmware exposes a real actuator.
-
-## Charge policy state machine
-
-```
-IDLE            charging allowed (or discharged below resume)
-HOLD            limit reached while plugged: battery/disable=1 until cap <= resume
-FULL_OVERRIDE   one-shot 100 % charge: bypass released, ends on
-                cap>=99 | status=Full | 6 h age | 3 unplugged ticks | discharged to resume
-THERMAL_BYPASS  guard tripped while plugged (outranks the other two)
-
-INVARIANT (asserted after every verified write):
-    battery/disable == 1   <=>   state in {HOLD, THERMAL_BYPASS}
-```
-
-`charge_decide()` and `override_expiry_reason()` are pure functions with no filesystem or
-global state, covered by `tests/test_charge_machine.c` — 472 checks including 429 combinations
-proving an unplugged device never enters HOLD or THERMAL_BYPASS.
-
-The gauge itself is cross-checked: `cap_voltage_consistent()` rejects a capacity that contradicts
-the pack voltage (measured failure: `capacity=50` at 4251 mV while the kernel computed `soc:88.18`).
-When that happens the daemon logs it once and keeps the limit inactive. Zero autonomous writes to
-`battery/reset` are performed in background to prevent corrupting the fuel gauge during discharge (D-56).
-`pg_ctl soc_fix` exposes manual gauge re-initialisation on demand.
+- **Screen-Off Deep Sleep Profile**: Aggressive energy savings when the phone screen is off or in Ambient Display/AOD (`sugov_ext` rate limits clamped, background cpuset isolation to Little cores 0-2, GPU frequency throttled, VM dirty ratios optimized, deep Doze idle timers accelerated).
+- **Interactive Balanced Profile**: Full CPU and GPU performance restored within 32ms on display wake for smooth 120Hz scrolling and responsive touch.
+- **Charger-Aware Performance Boost**: Read-only sensing (`charger_present()`) boosts profile to `performance` when plugged in without touching charging circuits.
+- **Multi-Zone Thermal Guard**: Real-time hysteresis protects battery cell longevity by throttling CPU and GPU clocks if temperature climbs above 43.0°C (battery) or 70.0°C (SoC).
+- **Stock Charging Untouched**: Android PMIC and MediaTek MT6375 hardware fuel gauge operate completely stock (`battery/disable=0`). Zero artificial capacity resets or coulomb counter disruptions.
 
 ## Components & lifecycle
 

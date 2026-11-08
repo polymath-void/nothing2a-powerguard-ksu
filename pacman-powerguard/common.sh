@@ -78,14 +78,6 @@ apply_cpusets() {
     fi
 }
 
-charge_bypass() {
-    if [ -x "$BIN" ]; then
-        "$BIN" charge_bypass "$1" 2>/dev/null
-    else
-        w /sys/class/power_supply/battery/disable "$1"
-    fi
-}
-
 apply_io() {
     if [ -x "$BIN" ]; then
         "$BIN" apply_io "$1" 2>/dev/null
@@ -329,7 +321,6 @@ restore_all() {
     apply_cpu "$up" "$dn"
     apply_cpu_caps "$p0" "$p6"
     apply_cpusets "$bg" "$sysbg"
-    charge_bypass 0
     gpu_cap "$g"
     apply_vm "$ex" "$wb" "$ra" "$sw"
     for d in sda sdb sdc; do

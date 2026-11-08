@@ -79,7 +79,6 @@ class TestPowerGuardNativeEngine(unittest.TestCase):
         for cmd in [
             [BIN_PG_CTL, "apply_cpu_caps", "1800000", "2300000"],
             [BIN_PG_CTL, "apply_cpusets", "0-3", "0-5"],
-            [BIN_PG_CTL, "charge_bypass", "0"],
         ]:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
             # May exit 0 or 1 depending on root permissions, but must not crash / abort
@@ -147,7 +146,9 @@ class TestKernelSUModuleScriptsAndInvariants(unittest.TestCase):
         self.assertIn("395", src_c)       # 39.5C battery clear
         self.assertIn("70000", src_c)     # 70.0C SoC trip
         self.assertIn("56000", src_c)     # 56.0C SoC clear
-        self.assertIn("apply_charge_bypass", src_c)
+        self.assertNotIn("apply_charge_bypass", src_c)
+        self.assertNotIn("battery/reset", src_c)
+        self.assertNotIn("battery/disable", src_c)
 
         # D-22 guard: daemon.sh must hand off to native C binary
         self.assertIn('exec "$BIN" daemon', daemon)
@@ -159,7 +160,7 @@ class TestKernelSUModuleScriptsAndInvariants(unittest.TestCase):
         # Scope A & B guards: CPU caps & Cpuset isolation in common.sh
         self.assertIn("apply_cpu_caps", common)
         self.assertIn("apply_cpusets", common)
-        self.assertIn("charge_bypass", common)
+        self.assertNotIn("charge_bypass", common)
 
 
 if __name__ == "__main__":

@@ -15,18 +15,15 @@
 #include <sys/system_properties.h>
 #include <errno.h>
 
-#define PG_VERSION   "v2.8"
+#define PG_VERSION   "v3.0"
 #define DEFAULT_MOD  "/data/adb/modules/pacman-powerguard"
 /* Persistent state lives OUTSIDE the module dir so KSU reinstall/update cannot wipe it (D-27). */
 #define PERSIST_DIR  "/data/adb/pacman-powerguard"
 #define PROFILE_FILE PERSIST_DIR "/profile"
-#define CHARGE_CONF  PERSIST_DIR "/charge.conf"
-#define CHARGE_FULL  PERSIST_DIR "/charge_full"
 #define PG_LOG       "/data/adb/ksu-perfbatt.log"
 #define PG_LOG_MAX   (512 * 1024)
 #define PG_DOZE_STATE PERSIST_DIR "/.doze_state"
 #define PG_BASELINE_MARK PERSIST_DIR "/.hw_saved"
-#define PG_ACTUATOR_STATE PERSIST_DIR "/.actuator_state"
 
 /* Set by SIGTERM/SIGINT/SIGHUP; checked at the top of every daemon iteration (D-37). */
 static volatile sig_atomic_t g_stop = 0;
@@ -36,7 +33,6 @@ static const char *g_screen_src = "(unset)";
 #define CPUF   "/sys/devices/system/cpu/cpufreq"
 #define PSY    "/sys/class/power_supply"
 #define GPU_UB "/sys/module/ged/parameters/gpu_cust_upbound_freq"
-#define BYPASS PSY "/battery/disable"
 
 static int safe_read(const char *path, char *buf, size_t max_len) {
     if (!path || !buf || max_len == 0) return 1;
@@ -70,20 +66,6 @@ static void copy_str(char *dst, size_t n, const char *src) {
 static int read_int(const char *path, int def) {
     char b[32];
     return (safe_read(path, b, sizeof(b)) == 0) ? atoi(b) : def;
-}
-
-/* Returns 1 only when a real value was read. sysfs reads can transiently return nothing
- * while the power_supply core is firing uevents (observed on battery/capacity), and a
- * fabricated default flipped the charge state machine every tick. */
-static int read_int_ex(const char *path, int *out) {
-    char b[32];
-    for (int attempt = 0; attempt < 3; attempt++) {
-        if (safe_read(path, b, sizeof(b)) == 0 && b[0] != '\0') {
-            *out = atoi(b);
-            return 1;
-        }
-    }
-    return 0;
 }
 
 /*
@@ -165,19 +147,6 @@ static void apply_cpusets(const char *bg, const char *sysbg) {
     if (sysbg && *sysbg) write_if_diff("/dev/cpuset/system-background/cpus", sysbg);
 }
 
-/*
- * Charge-bypass write with readback verification (D-38).
- * Returns 0 = node holds the requested value, 1 = write rejected or overwritten.
- * The daemon must never report "engaged"/"released" without this returning 0.
- */
-static int apply_charge_bypass(const char *val) {
-    int rc = write_if_diff(BYPASS, val);
-    if (rc == 1) return 1;                  /* open/write failed */
-
-    char rb[32];
-    if (safe_read(BYPASS, rb, sizeof(rb)) != 0) return 1;
-    return (strcmp(rb, val) == 0) ? 0 : 1;  /* readback is the only truth */
-}
 
 static void apply_gpu(const char *khz) {
     write_if_diff(GPU_UB, khz);
@@ -375,61 +344,9 @@ static int apply_hw_profile(const char *mode, int fast_only, int *applied) {
     return 0;
 }
 
-/* Explicit charge policy states (T3.6). Invariant: battery/disable==1 iff state is
- * HOLD or THERMAL_BYPASS. */
-typedef enum { ST_IDLE = 0, ST_HOLD, ST_FULL_OVERRIDE, ST_THERMAL_BYPASS } ChargeState;
-
-static const char *charge_state_name(ChargeState s) {
-    switch (s) {
-        case ST_HOLD:           return "HOLD";
-        case ST_FULL_OVERRIDE:  return "FULL_OVERRIDE";
-        case ST_THERMAL_BYPASS: return "THERMAL_BYPASS";
-        default:                return "IDLE";
-    }
-}
-
-/* ---- pure decision helpers (unit-tested by tests/test_charge_machine.c) ---- */
-
-typedef struct {
-    int cc_on;              /* charge limit enabled */
-    int limit;              /* stop charging at this % */
-    int resume;             /* allow charging again at/below this % */
-    int cap;                /* battery capacity % */
-    int chg;                /* usb/online */
-    int thermal;            /* thermal guard tripped */
-    int full_override;      /* charge_full flag present */
-    int status_full;        /* battery/status == "Full" */
-    ChargeState prev;
-} ChargeInput;
-
-/* Returns the reason an active one-shot override must end, or NULL to keep it.
- * age_s < 0 means the file timestamp is unknown. */
-static const char *override_expiry_reason(int cap, int status_full, long age_s,
-                                          int chg, int resume, int unplugged_ticks) {
-    if (cap >= 99)                              return "cap>=99";
-    if (status_full)                            return "status=Full";
-    if (age_s > (long)6 * 3600)                 return "expired 6h";
-    if (chg == 0 && unplugged_ticks >= 3)       return "unplugged (override abandoned)";
-    if (chg == 0 && cap <= resume)              return "discharged to resume";
-    return NULL;
-}
-
-/* The whole charge policy in one pure function: no filesystem, no globals. */
-static ChargeState charge_decide(const ChargeInput *in) {
-    if (in->thermal && in->chg == 1) return ST_THERMAL_BYPASS;
-    if (in->full_override)           return ST_FULL_OVERRIDE;
-    int hold = 0;
-    if (in->cc_on && in->chg == 1) {
-        if (in->cap >= in->limit) hold = 1;
-        else if (in->prev == ST_HOLD && in->cap > in->resume) hold = 1;
-    }
-    return hold ? ST_HOLD : ST_IDLE;
-}
-
 /* Charger presence (D-49). Measured: this device charges over a USB-PD PPS path where
  * `usb/online` stays 0 while `primary_chg/online` is 5 and `battery/status` is "Charging".
- * The framework itself reports "AC powered: true" in `dumpsys battery`. Using usb/online
- * alone made the charge limit, the thermal bypass and the charging profile unreachable. */
+ * The framework itself reports "AC powered: true" in `dumpsys battery`. */
 static int presence_from(int usb, int primary, int ac, int dc, int wireless, const char *status) {
     if (primary != 0 || usb == 1 || ac == 1 || dc == 1 || wireless == 1) return 1;
     if (status && (strcmp(status, "Charging") == 0 || strcmp(status, "Full") == 0)) return 1;
@@ -445,20 +362,6 @@ static int charger_present(void) {
                          read_int(PSY "/dc/online", 0),
                          read_int(PSY "/wireless/online", 0),
                          st);
-}
-
-/* A Li-ion SoC is only believable if it agrees with the pack voltage.
- * Only reject gross, impossible physics anomalies (e.g. 50% at 4.25V+ while charging, or 90% at 3.6V).
- * Discharging packs at 4.15V-4.22V regularly read 70-75% under light load; narrow thresholds cause
- * false-positive death loops (D-56). */
-static int cap_voltage_consistent(int cap, int voltage_uv) {
-    if (cap < 0 || cap > 100) return 0;
-    int mv = voltage_uv / 1000;
-    if (mv <= 0) return 1;                       /* no voltage: nothing to contradict */
-    if (mv >= 4250 && cap < 55) return 0;        /* 4.25 V+ cannot physically be below ~55 % */
-    if (mv <= 3650 && cap > 60) return 0;        /* 3.65 V- cannot physically be above ~60 % */
-    if (mv <= 3500 && cap > 20) return 0;        /* 3.50 V- cannot physically be above ~20 % */
-    return 1;
 }
 
 /* Thermal hysteresis as a pure function. Inputs: battery deci-C, SoC milli-C, previous
@@ -736,23 +639,6 @@ static void daemon_log(const char *msg) {
     fclose(fp);
 }
 
-/* ---------- charge policy ---------- */
-
-typedef struct { int on, limit, resume, actuator_disable; } ChargeCfg;
-
-/* charge.conf: "<on|off> <limit> <resume>", e.g. "on 80 75". Missing file = on 80 75. */
-static void read_charge_cfg(ChargeCfg *c) {
-    c->on = 1; c->limit = 80; c->resume = 75; c->actuator_disable = 0;
-    char buf[96], st[8] = "on", act[24] = "";
-    int l = 80, r = 75;
-    if (safe_read(CHARGE_CONF, buf, sizeof(buf)) != 0) return;
-    int k = sscanf(buf, "%7s %d %d %23s", st, &l, &r, act);
-    if (k >= 1) c->on = (strcmp(st, "off") != 0);
-    if (k >= 3 && l >= 50 && l <= 100 && r >= 40 && r < l) { c->limit = l; c->resume = r; }
-    /* Writing battery/disable is OPT-IN only: measured to be a no-op for charging AND to
-     * corrupt the published SoC on this firmware (capacity 50%% at 4.25 V). */
-    c->actuator_disable = (k >= 4 && strcmp(act, "actuator=disable") == 0);
-}
 
 /* ---------- KSU manager status line (module.prop description) ---------- */
 
@@ -839,56 +725,12 @@ static int cycle_profile(void) {
     return apply_named_profile(next);
 }
 
-static int toggle_full_charge(void) {
-    mkdir(PERSIST_DIR, 0755);
-    if (access(CHARGE_FULL, F_OK) == 0) {
-        unlink(CHARGE_FULL);
-        daemon_log("action: immediate full charge cancelled");
-        printf("\n>>> Immediate Full Charge: CANCELLED (Normal 80%% battery limit restored)\n");
-    } else {
-        FILE *fp = fopen(CHARGE_FULL, "w");
-        if (fp) { fprintf(fp, "1\n"); fclose(fp); }
-        int rc = apply_charge_bypass("0");
-        if (rc != 0) {
-            unlink(CHARGE_FULL);            /* do not leave a flag the hardware ignores */
-            daemon_log("action: immediate full charge FAILED (battery/disable not verified)");
-            printf("\n>>> Immediate Full Charge: FAILED — battery/disable did not accept 0\n");
-            return 1;
-        }
-        daemon_log("action: immediate full charge engaged");
-        printf("\n>>> Immediate Full Charge: flagged (advisory — actuator unverified on this firmware)\n");
-    }
-    return 0;
-}
-
-static int toggle_charge_limit(const char *arg) {
-    mkdir(PERSIST_DIR, 0755);
-    ChargeCfg cc;
-    read_charge_cfg(&cc);
-    if (arg && strcmp(arg, "on") == 0) cc.on = 1;
-    else if (arg && strcmp(arg, "off") == 0) cc.on = 0;
-    else cc.on = !cc.on;
-
-    FILE *fp = fopen(CHARGE_CONF, "w");
-    if (fp) {
-        fprintf(fp, "%s %d %d\n", cc.on ? "on" : "off", cc.limit, cc.resume);
-        fclose(fp);
-    }
-    if (!cc.on && apply_charge_bypass("0") != 0) {
-        daemon_log("action: limit disabled but battery/disable=0 not verified");
-        printf("\n>>> WARN: battery/disable did not accept 0 (check SELinux/sysfs)\n");
-    }
-    printf("\n>>> Battery Protection Limit: %s (%d%% cap, resume at %d%%)\n",
-           cc.on ? "ENABLED" : "DISABLED", cc.limit, cc.resume);
-    return 0;
-}
-
 /* Forward declarations */
 static int cmd_status(const char *moddir);
 
 /*
  * KernelSU Action Trigger Cockpit:
- * - Direct CLI argument dispatch (cycle, full, limit, drift, status, <profile>).
+ * - Direct CLI argument dispatch (cycle, drift, status, <profile>).
  * - Interactive menu with 3.5s STDIN poll timeout for KSU Action button taps.
  * - Zero hanging in non-interactive shells.
  */
@@ -896,10 +738,6 @@ static int cmd_action(int argc, char **argv, const char *moddir) {
     if (argc >= 3) {
         const char *sub = argv[2];
         if (strcmp(sub, "cycle") == 0) return cycle_profile();
-        if (strcmp(sub, "full") == 0 || strcmp(sub, "charge_full") == 0) return toggle_full_charge();
-        if (strcmp(sub, "limit") == 0) {
-            return toggle_charge_limit((argc >= 4) ? argv[3] : NULL);
-        }
         if (strcmp(sub, "drift") == 0) {
             char mode[32] = "auto";
             safe_read(PROFILE_FILE, mode, sizeof(mode));
@@ -923,9 +761,6 @@ static int cmd_action(int argc, char **argv, const char *moddir) {
     int soc = read_int("/sys/class/thermal/thermal_zone0/temp", 0);
     int chg = charger_present();
     int cap = read_int(PSY "/battery/capacity", -1);
-    ChargeCfg cc;
-    read_charge_cfg(&cc);
-    int full_override = (access(CHARGE_FULL, F_OK) == 0);
 
     printf("====================================================\n");
     printf("        PowerGuard %s — Kernel Action Trigger        \n", PG_VERSION);
@@ -934,20 +769,15 @@ static int cmd_action(int argc, char **argv, const char *moddir) {
     printf(" Display State  : %s\n", is_screen_awake() ? "AWAKE (Interactive)" : "SLEEP / AOD");
     printf(" Battery / Temp : %d%% | %d.%dC (Battery) | %d.%dC (SoC)\n",
            cap, temp / 10, abs(temp % 10), soc / 1000, abs((soc % 1000) / 100));
-    printf(" Power Source   : %s\n", chg ? "PLUGGED IN (Charging/Bypass)" : "DISCHARGING (Battery)");
-    printf(" Charge Limit   : %s (%d%% stop / %d%% resume) | ADVISORY | Override: %s\n",
-           cc.on ? "ON" : "OFF", cc.limit, cc.resume, full_override ? "100% ONE-SHOT ON" : "OFF");
+    printf(" Power Source   : %s\n", chg ? "PLUGGED IN (Charging)" : "DISCHARGING (Battery)");
     printf(" Thermal Guard  : %s\n", (temp >= 430 || soc >= 70000) ? "THROTTLED" : "NORMAL (OK)");
     printf("====================================================\n");
     printf(" Select Action:\n");
     printf("   [1] Advance Profile Cycle (auto -> batt -> bal -> perf)\n");
-    printf("   [2] Toggle Immediate Full Charge (100%% One-Shot Cycle)\n");
-    printf("   [3] Toggle Charge Limit (%s) [ADVISORY — not enforced on this firmware]\n",
-           cc.on ? "Turn OFF" : "Turn ON 80/75%");
-    printf("   [4] Hardware Drift Audit (Live Kernel Sysfs vs Target)\n");
-    printf("   [5] Exit / Status Only\n");
+    printf("   [2] Hardware Drift Audit (Live Kernel Sysfs vs Target)\n");
+    printf("   [3] Exit / Status Only\n");
     printf("----------------------------------------------------\n");
-    printf(" Auto-advancing profile in 3.5s... Enter [1-5]: ");
+    printf(" Auto-advancing profile in 3.5s... Enter [1-3]: ");
     fflush(stdout);
 
     struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
@@ -959,10 +789,8 @@ static int cmd_action(int argc, char **argv, const char *moddir) {
             printf("%c\n", ch);
             switch (ch) {
                 case '1': return cycle_profile();
-                case '2': return toggle_full_charge();
-                case '3': return toggle_charge_limit(NULL);
-                case '4': return drift_report(eff);
-                case '5': printf("Exiting without changes.\n"); return 0;
+                case '2': return drift_report(eff);
+                case '3': printf("Exiting without changes.\n"); return 0;
                 default:
                     printf("Unknown selection '%c'. Advancing profile.\n", ch);
                     return cycle_profile();
@@ -1056,19 +884,9 @@ static int run_daemon(const char *moddir) {
     pin_pid(getpid(), "0,1");
     if (nice(10) == -1 && errno != 0) { /* non-fatal */ }
 
-    /* Clear any stale bypass on startup and prove the write landed (D-38). */
-    if (apply_charge_bypass("0") != 0) {
-        daemon_log("startup: WARN battery/disable=0 not verified (guard may be degraded)");
-    }
-
     char last_eff[32] = "";
     char last_key[128] = "";
-    int thermal_throttled = 0, thermal_bypass = 0, limit_hold = 0, unplug_ticks = 0;
-    int bypass_fail = 0, applied_once = 0, thermal_degraded_logged = 0;
-    int hold_ticks = 0, actuator_checked = 0, actuator_ok = 0, last_cap = -1;
-    int cap_suspect = 0, cap_suspect_logged = 0;
-    int advisory_logged = 0;
-    ChargeState previous_state = ST_IDLE;
+    int thermal_throttled = 0, applied_once = 0, thermal_degraded_logged = 0;
     int last_throttling = -1;           /* -1 = unknown (first pass) */
     unsigned int tick = 0;
 
@@ -1106,13 +924,7 @@ static int run_daemon(const char *moddir) {
         int temp = read_int(PSY "/battery/temp", 0);
         int chg  = charger_present();
         int soc  = read_int("/sys/class/thermal/thermal_zone0/temp", 0);
-        int cap_now = 0, volt_uv = read_int(PSY "/battery/voltage_now", 0);
-        if (read_int_ex(PSY "/battery/capacity", &cap_now)) {
-            last_cap = cap_now;
-            cap_suspect = !cap_voltage_consistent(cap_now, volt_uv);
-        }
-        int cap = (last_cap >= 0) ? last_cap : 0;
-        int cap_known = (last_cap >= 0) && !cap_suspect;
+        int cap  = read_int(PSY "/battery/capacity", -1);
 
         /* Multi-Zone Thermal Hysteresis:
          * Battery: Trip >= 43.0C (430 deci-C), Clear <= 39.5C (395 deci-C)
@@ -1123,7 +935,7 @@ static int run_daemon(const char *moddir) {
         if (tr.event && strcmp(tr.event, "degraded") == 0) {
             if (!thermal_degraded_logged) {
                 thermal_degraded_logged = 1;
-                snprintf(logmsg, sizeof(logmsg), "thermal: sensors unreadable (batt=%d soc=%d) — guard held, no bypass", temp, soc);
+                snprintf(logmsg, sizeof(logmsg), "thermal: sensors unreadable (batt=%d soc=%d) — guard held", temp, soc);
                 daemon_log(logmsg);
             }
         } else if (tr.event) {
@@ -1132,113 +944,11 @@ static int run_daemon(const char *moddir) {
                      strcmp(tr.event, "trip") == 0 ? "tripped" : "cleared", temp, soc, chg);
             daemon_log(logmsg);
         }
-        /* Engage on trip, or if the charger is plugged in while already hot. */
-        /* ---- Charge state machine (T3.6/T3.7) -------------------------------------------------
-         * States: IDLE | HOLD | FULL_OVERRIDE | THERMAL_BYPASS
-         * Invariant (asserted after every verified write):
-         *     battery/disable == 1  <=>  state in {HOLD, THERMAL_BYPASS}
-         */
-        ChargeCfg cc;
-        read_charge_cfg(&cc);
-        char batt_status[32] = "";
-        safe_read(PSY "/battery/status", batt_status, sizeof(batt_status));
-        int status_full = (strcmp(batt_status, "Full") == 0);
-
-        /* One-shot full-charge override lifecycle + expiry (T3.7). */
-        int full = (access(CHARGE_FULL, F_OK) == 0);
-        if (full) {
-            struct stat sb;
-            long age = -1;
-            if (stat(CHARGE_FULL, &sb) == 0) age = (long)time(NULL) - (long)sb.st_mtime;
-            if (chg == 1) unplug_ticks = 0;
-            else if (unplug_ticks < 1000) unplug_ticks++;
-            const char *why = override_expiry_reason(cap, status_full, age, chg, cc.resume, unplug_ticks);
-            if (why) {
-                unlink(CHARGE_FULL);
-                full = 0;
-                snprintf(logmsg, sizeof(logmsg),
-                         "charge: full-charge override ended (%s, cap=%d status=%s)", why, cap, batt_status);
-                daemon_log(logmsg);
-                unplug_ticks = 0;
-            }
-        } else {
-            unplug_ticks = 0;
-        }
-
-        ChargeInput cin = {
-            .cc_on = cc.on && cap_known, .limit = cc.limit, .resume = cc.resume,
-            .cap = cap_known ? cap : 0, .chg = chg, .thermal = (thermal_throttled && tr.measured),
-            .full_override = full, .status_full = status_full, .prev = previous_state,
-        };
-        ChargeState state = charge_decide(&cin);
-
-        if (state != previous_state) {
-            snprintf(logmsg, sizeof(logmsg),
-                     "charge: %s -> %s (cap=%d chg=%d status=%s limit=%s %d/%d)",
-                     charge_state_name(previous_state), charge_state_name(state),
-                     cap, chg, batt_status[0] ? batt_status : "?", cc.on ? "on" : "off",
-                     cc.limit, cc.resume);
-            daemon_log(logmsg);
-            previous_state = state;
-        }
-        limit_hold = (state == ST_HOLD);
-        thermal_bypass = (state == ST_THERMAL_BYPASS);
-
-        int want_bypass = (state == ST_HOLD || state == ST_THERMAL_BYPASS);
-        /* Actuator verification: with bypass held, charging must actually stop. Measured on this
-         * firmware, `battery/disable=1` is accepted but ignored under USB-PD PPS — so the module
-         * proves it instead of claiming it. */
-        if (!cc.actuator_disable) {
-            /* Advisory mode (default): compute the state, touch nothing. */
-            if ((state == ST_HOLD || state == ST_THERMAL_BYPASS) && !advisory_logged) {
-                advisory_logged = 1;
-                snprintf(logmsg, sizeof(logmsg),
-                         "charge: %s requested but actuator writes are disabled (advisory) — battery/disable untouched",
-                         charge_state_name(state));
-                daemon_log(logmsg);
-            }
-            bypass_fail = 0;
-        } else if (want_bypass) {
-            if (hold_ticks < 1000) hold_ticks++;
-            if (!actuator_checked && hold_ticks >= 5) {
-                char ast[32] = "";
-                safe_read(PSY "/battery/status", ast, sizeof(ast));
-                int cur = read_int(PSY "/battery/current_now", 0);
-                actuator_checked = 1;
-                actuator_ok = (strcmp(ast, "Charging") != 0) || (cur <= 0);
-                FILE *af = fopen(PG_ACTUATOR_STATE, "w");
-                if (af) {
-                    fprintf(af, "%s boot=%s epoch=%ld status=%s current=%d\n",
-                            actuator_ok ? "verified" : "INEFFECTIVE",
-                            g_boot_id, (long)time(NULL), ast[0] ? ast : "?", cur);
-                    fclose(af);
-                }
-                if (actuator_ok) daemon_log("charge: actuator verified (charging stopped while hold requested)");
-                else daemon_log("charge: WARN actuator INEFFECTIVE — battery/disable is ignored by this firmware; protection NOT claimed");
-            }
-        } else {
-            hold_ticks = 0;
-            actuator_checked = 0;
-            actuator_ok = 0;
-        }
-
-        if (cc.actuator_disable && apply_charge_bypass(want_bypass ? "1" : "0") != 0) {
-            if (!bypass_fail) {
-                bypass_fail = 1;
-                snprintf(logmsg, sizeof(logmsg),
-                         "charge: WARN bypass not verified (state=%s want=%d) — invariant broken",
-                         charge_state_name(state), want_bypass);
-                daemon_log(logmsg);
-            }
-        } else if (bypass_fail) {
-            bypass_fail = 0;
-            daemon_log("charge: bypass write verified again");
-        }
 
         const char *eff = mode;
         if (!is_auto) {
             last_eff[0] = '\0';
-            if (tick % 300 == 0) apply_hw_profile(mode, 1, NULL);  /* heal caps/gpu only; contested nodes are not in a caps-only profile */
+            if (tick % 300 == 0) apply_hw_profile(mode, 1, NULL);  /* heal caps/gpu only */
         } else {
             if (thermal_throttled)  eff = "battery";
             else if (!awake)        eff = "sleep";
@@ -1253,29 +963,13 @@ static int run_daemon(const char *moddir) {
                 daemon_log(logmsg);
                 copy_str(last_eff, sizeof(last_eff), eff);
             } else if (tick % 300 == 0) {
-                /* Heal caps/GPU every ~10 min. Contested nodes are NOT re-asserted while awake. */
                 apply_hw_profile(eff, 1, NULL);
             }
         }
 
         if (!applied_once) { mark_applied(); applied_once = 1; }
-        if (cap_suspect) {
-            if (!cap_suspect_logged) {
-                cap_suspect_logged = 1;
-                snprintf(logmsg, sizeof(logmsg),
-                         "soc: gauge inconsistent (capacity=%d%% voltage=%dmV) — limit inactive",
-                         cap_now, volt_uv / 1000);
-                daemon_log(logmsg);
-            }
-        } else {
-            if (cap_suspect_logged) {
-                cap_suspect_logged = 0;
-                daemon_log("soc: gauge consistent again, limit active");
-            }
-        }
 
-        /* State-scoped control (D1/M15): on leaving a throttling profile, release the contested
-         * nodes once, using the values captured in the baseline. No re-assertion afterwards. */
+        /* State-scoped control: release contested nodes on exit from sleep/battery */
         int throttling = (strcmp(eff, "sleep") == 0 || strcmp(eff, "battery") == 0);
         if (last_throttling == 1 && !throttling) {
             int rel = release_contested();
@@ -1286,36 +980,29 @@ static int run_daemon(const char *moddir) {
 
         /* Publish state: only on change, plus a periodic refresh of battery/temp numbers. */
         char key[128];
-        snprintf(key, sizeof(key), "%s|%s|%d|%d|%d|%d|%d|%d|%d",
-                 mode, eff, chg, limit_hold, full, thermal_throttled, thermal_bypass, cc.on, cc.limit);
+        snprintf(key, sizeof(key), "%s|%s|%d|%d", mode, eff, chg, thermal_throttled);
         if (strcmp(key, last_key) != 0 || tick % 300 == 0) {
             copy_str(last_key, sizeof(last_key), key);
             FILE *rf = fopen(rtfile, "w");
             if (rf) {
-                fprintf(rf, "mode=%s eff=%s hold=%d full=%d thermal=%d bypass=%d awake=%d\n",
-                        mode, eff, limit_hold, full, thermal_throttled, thermal_bypass, awake);
+                fprintf(rf, "mode=%s eff=%s thermal=%d awake=%d chg=%d\n",
+                        mode, eff, thermal_throttled, awake, chg);
                 fclose(rf);
             }
-            char lim[48], desc[320];
-            if (!cc.on) snprintf(lim, sizeof(lim), "limit off");
-            else snprintf(lim, sizeof(lim), "limit %d/%d%% (advisory)%s", cc.limit, cc.resume,
-                          full ? " (full once)" : limit_hold ? " [holding]" : "");
+            char desc[320];
             snprintf(desc, sizeof(desc),
-                     "%s %s%s | %d%% %d.%dC%s | %s | %s | Action = menu",
+                     "%s %s%s | %d%% %d.%dC%s | %s | Action = menu",
                      is_auto ? "auto:" : "manual:", eff,
                      awake ? "" : " (sleep)",
                      cap, temp / 10, abs(temp % 10),
-                     chg ? ((thermal_bypass || limit_hold) ? " plugged (paused)" : " charging") : "",
-                     lim, thermal_throttled ? "THERMAL THROTTLE" : "thermal ok");
+                     chg ? " charging" : " battery",
+                     thermal_throttled ? "THERMAL THROTTLE" : "thermal ok");
             set_description(moddir, desc);
         }
     }
 
-    /* Shutdown contract (D-37): never leave the charger cut off on exit. */
-    int rel = apply_charge_bypass("0");
     unlink(pidfile);
-    if (rel != 0) daemon_log("shutdown: WARN battery/disable=0 not verified");
-    else          daemon_log("shutdown: bypass released, pidfile removed");
+    daemon_log("shutdown: daemon stopped, pidfile removed");
     return 0;
 }
 
@@ -1335,16 +1022,6 @@ static void print_baseline_state(void) {
            boot[0] ? " boot=" : "", boot);
 }
 
-/* Actuator verdict written by the daemon after verifying that charging actually stopped. */
-static void print_actuator_state(void) {
-    char buf[96] = "";
-    ChargeCfg cc; read_charge_cfg(&cc);
-    if (!cc.actuator_disable) { printf("actuator=disabled(advisory,no-write)"); return; }
-    if (safe_read(PG_ACTUATOR_STATE, buf, sizeof(buf)) != 0) { printf("actuator=unproven"); return; }
-    if (strncmp(buf, "verified", 8) == 0) printf("actuator=verified(%s)", buf);
-    else printf("actuator=INEFFECTIVE(%s)", buf);
-}
-
 /* Doze status comes from the verified-apply marker written by common.sh (no JVM in status). */
 static void print_doze_state(void) {
     char buf[64] = "";
@@ -1354,7 +1031,7 @@ static void print_doze_state(void) {
 }
 
 static int cmd_status(const char *moddir) {
-    char mode[32] = "auto", rt[256] = "", rtfile[256], eff[32], v[16];
+    char mode[32] = "auto", rt[256] = "", rtfile[256], eff[32] = "auto";
     safe_read(PROFILE_FILE, mode, sizeof(mode));
     snprintf(rtfile, sizeof(rtfile), "%s/state/runtime", moddir);
     safe_read(rtfile, rt, sizeof(rt));
@@ -1363,8 +1040,8 @@ static int cmd_status(const char *moddir) {
 
     int temp = read_int(PSY "/battery/temp", 0);
     int soc = read_int("/sys/class/thermal/thermal_zone0/temp", 0);
-    ChargeCfg cc;
-    read_charge_cfg(&cc);
+    int cap = read_int(PSY "/battery/capacity", -1);
+    int chg = charger_present();
 
     printf("PowerGuard %s\n", PG_VERSION);
     int awake = is_screen_awake();
@@ -1372,19 +1049,11 @@ static int cmd_status(const char *moddir) {
     printf("control=%s\n", profile_throttling(eff)
            ? "throttling (owns sugov+cpuset: they hold in this state)"
            : "caps-only (sugov+cpuset owned by vendor perf HAL / system_server)");
-    printf("battery=%d%% temp=%d.%dC soc=%d.%dC charger=%d bypass(disable)=%d\n",
-           read_int(PSY "/battery/capacity", -1), temp / 10, abs(temp % 10),
-           soc / 1000, abs((soc % 1000) / 100), charger_present(), read_int(BYPASS, -1));
+    printf("battery=%d%% temp=%d.%dC soc=%d.%dC charger=%d\n",
+           cap, temp / 10, abs(temp % 10), soc / 1000, abs((soc % 1000) / 100), chg);
     print_baseline_state();
     print_doze_state();
-    print_actuator_state();
     printf("\n");
-    printf("note: charge limit is advisory on this firmware — see actuator= above\n");
-    printf("charge: limit=%s %d/%d ADVISORY full_once=%d", cc.on ? "on" : "off", cc.limit, cc.resume,
-           access(CHARGE_FULL, F_OK) == 0);
-    kv_get(rt, "hold", v, sizeof(v));    printf(" hold=%s", v[0] ? v : "?");
-    kv_get(rt, "thermal", v, sizeof(v)); printf(" thermal=%s", v[0] ? v : "?");
-    printf("%s\n", rt[0] ? "" : "  (daemon runtime state missing: daemon not running?)");
     drift_report(eff);
     return 0;
 }
@@ -1392,7 +1061,7 @@ static int cmd_status(const char *moddir) {
 static void print_usage(const char *prog) {
     fprintf(stderr, "Usage: %s <cmd> [args...]\n"
                     "Commands:\n"
-                    "  action [cycle|full|limit|drift|status|<profile>]  Run KSU action cockpit / dispatch\n"
+                    "  action [cycle|drift|status|<profile>]  Run KSU action cockpit / dispatch\n"
                     "  status [moddir]          Human status + drift report\n"
                     "  drift <profile>          Want-vs-live report for a profile table\n"
                     "  w <path> <val>           Write value to sysfs/proc node\n"
@@ -1401,9 +1070,7 @@ static void print_usage(const char *prog) {
                     "  apply_cpu <up> <down>    Apply CPU sugov_ext rate limits\n"
                     "  apply_cpu_caps <p0> <p6> Apply CPU scaling_max_freq caps (kHz)\n"
                     "  apply_cpusets <bg> <sys> Apply cpusets for background & sys-bg\n"
-                    "  charge_bypass <0|1>      Control battery charge bypass (disable charging)\n"
                     "  release                  Release sugov+cpuset to baseline (recovery)\n"
-                    "  soc_fix                  Re-initialise the fuel gauge (battery/reset=1)\n"
                     "  apply_gpu <khz>          Apply GPU cust upbound freq\n"
                     "  apply_io <kb>            Apply read_ahead_kb to /sys/block/sd*\n"
                     "  apply_vm <exp> <wb> <ratio> <swap> Apply VM tunables\n"
@@ -1435,10 +1102,6 @@ int main(int argc, char **argv) {
         return 0;
     } else if (strcmp(cmd, "cycle") == 0) {
         return cycle_profile();
-    } else if (strcmp(cmd, "full") == 0 || strcmp(cmd, "charge_full") == 0) {
-        return toggle_full_charge();
-    } else if (strcmp(cmd, "limit") == 0) {
-        return toggle_charge_limit((argc >= 3) ? argv[2] : NULL);
     } else if (strcmp(cmd, "w") == 0) {
         if (argc < 4) return 1;
         return safe_write(argv[2], argv[3]);
@@ -1470,27 +1133,10 @@ int main(int argc, char **argv) {
         if (argc < 4) return 1;
         apply_cpusets(argv[2], argv[3]);
         return 0;
-    } else if (strcmp(cmd, "soc_fix") == 0) {
-        char b[32] = "";
-        safe_read(PSY "/battery/capacity", b, sizeof(b));
-        printf("soc_fix: capacity before = %s%%\n", b[0] ? b : "?");
-        if (write_if_diff(PSY "/battery/reset", "1") == 1) {
-            fprintf(stderr, "soc_fix: battery/reset not writable\n");
-            return 1;
-        }
-        sleep(4);
-        b[0] = '\0';
-        safe_read(PSY "/battery/capacity", b, sizeof(b));
-        printf("soc_fix: capacity after  = %s%%\n", b[0] ? b : "?");
-        return 0;
     } else if (strcmp(cmd, "release") == 0) {
         int rel = release_contested();
         printf("release: contested nodes restored (%d/6)\n", rel);
         return rel == 6 ? 0 : 1;
-    } else if (strcmp(cmd, "charge_bypass") == 0) {
-        if (argc < 3) return 1;
-        return apply_charge_bypass(argv[2]);
-        return 0;
     } else if (strcmp(cmd, "apply_gpu") == 0) {
         if (argc < 3) return 1;
         apply_gpu(argv[2]);

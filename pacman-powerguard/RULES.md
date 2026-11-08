@@ -11,9 +11,11 @@
    on-device before use.
 3. **Guarded writes only.** All sysfs writes go through `write_if_diff()` (or `w()` in the
    shell fallback). A missing node is a no-op, never a bootloop vector.
-4. **Verified safety writes.** `battery/disable` is written only through
-   `apply_charge_bypass()`, which confirms the value by readback. Never log "engaged"/
-   "released" for an unverified write.
+4. **Untouched Battery & Charging Subsystem (v3.0 HARD INVARIANT).** Never touch
+   `/sys/class/power_supply/battery/disable`, `/sys/class/power_supply/battery/reset`, or
+   any charging limit / reset nodes. Battery and charging configurations remain 100%
+   factory stock. PowerGuard focuses exclusively on pure battery savings: state-scoped
+   CPU/GPU frequency capping, background core pinning, VM tuning, Android Doze, and screen-off sleep optimization.
 5. **State-scoped control.** `sugov_ext/*` and `/dev/cpuset/*` are written ONLY while in the
    throttling profiles (`sleep`, `battery`) where they provably hold (measured ≥30 s asleep).
    Leaving a throttling profile releases them **once** via `release_contested()`; they are
@@ -23,8 +25,9 @@
 7. **No unmeasured claims.** No doc, log line, `ui_print` or `module.prop` description may
    state a performance number that has not been measured on the device with a reproducible
    command. (v2.3.1 removed "< 40 μs" and "1 ms surge".)
-8. **Shutdown contract.** Any code that can set `battery/disable=1` must guarantee release on
-   `SIGTERM/SIGINT/SIGHUP` and on daemon start.
+8. **Thermal Protection via Frequency Caps Only.** Thermal protection operates purely through
+   CPU/GPU frequency capping (stepping down to `battery` profile on thermal trip), never
+   through charging disable or battery mutations.
 9. **Baseline capture window.** The hardware baseline is captured before any PowerGuard
    mutation (post-fs-data or `service.sh` before `do_apply`). It is atomic
    (`tmp+fsync+rename`) and refused if it already contains PowerGuard's own sugov values.
@@ -33,18 +36,14 @@
     cache scoped to `boot_id`, failure surfaced as `doze=off`.
 11. **No dynamic memory mutation.** No `swapoff`, no zRAM resize inside runtime loops.
 12. **Brightness sovereignty (HARD).** Never write `screen_brightness_mode`.
-13. **Zero Java VM spawns in transitions.** Screen lock/unlock and thermal/charge changes must
+13. **Zero Java VM spawns in transitions.** Screen lock/unlock transitions must
     only perform sysfs/procfs I/O in the C daemon.
 14. **Persistent state outside `$MODDIR`** at `/data/adb/pacman-powerguard/`.
 15. **Uninstall must be verified.** Retry the framework restore (5×10 s with `settings get`
     comparison) and delete the state directory only after verification; otherwise keep it.
-16. **No unenforceable promise.** The charge limit is ADVISORY on firmware where the actuator is
-    unverified; the daemon must report `actuator=verified|INEFFECTIVE` and never claim protection.
-17. **Plausible SoC only.** Never act on a capacity that contradicts the pack voltage
-    (`cap_voltage_consistent`). A divergence is logged once and keeps charge limits advisory.
-    Never autonomously write to `battery/reset` during background monitoring (D-56); manual
-    re-initialisation is strictly reserved for `pg_ctl soc_fix`.
-18. **Gates before packaging:** `clang -Werror` clean, `sh -n` on every script, python suite
+16. **Zero Charging/Fuel-Gauge Code.** All charging controls, limits, bypasses, and fuel-gauge
+    resets are permanently eliminated. Stock battery charging and fuel gauge operation are untouched.
+17. **Gates before packaging:** `clang -Werror` clean, `sh -n` on every script, python suite
     green, and `tests/test_charge_machine.c` green (`scripts/build.sh` enforces all four).
 
 ## Verified Interface Table (live-probed, root, 2026-11-08)
