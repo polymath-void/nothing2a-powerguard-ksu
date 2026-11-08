@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0",
+  "name": "ksu-perfbatt",
+  "slug": "ksu-perfbatt",
+  "description": "KernelSU module: PowerGuard v2.3.1 \u2014 native C power daemon for Nothing Phone 2a (MT6886) with verified charge state machine, thermal guard and doze",
+  "category": "project",
+  "stack": [
+    "kernelsu",
+    "c",
+    "posix-shell",
+    "clang"
+  ],
+  "status": "active",
+  "created_at": "2026-11-07T18:33:37.893152+00:00",
+  "updated_at": "2026-11-08T01:37:43.597407+00:00",
+  "created_by": "pcloud-agent",
+  "git": {
+    "has_repo": true,
+    "remote_url": "",
+    "branch": "main",
+    "head_commit": "37850fac3f33d7feadd25a4fc0917199b8e72933",
+    "has_uncommitted_changes": false
+  },
+  "backup": {
+    "enabled": true,
+    "keep_versions": 15,
+    "extra_ignore": []
+  }
+}
