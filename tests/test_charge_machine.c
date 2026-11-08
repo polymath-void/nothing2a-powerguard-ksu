@@ -124,6 +124,8 @@ static void test_soc_plausibility(void) {
     CHECK(cap_voltage_consistent(50, 4251000) == 0, "50% at 4.251V is rejected");
     CHECK(cap_voltage_consistent(95, 4251000) == 1, "95% at 4.251V is plausible");
     CHECK(cap_voltage_consistent(88, 4247000) == 1, "88% at 4.247V is plausible");
+    CHECK(cap_voltage_consistent(74, 4317000) == 1, "74% at 4.317V under load is plausible (D-56)");
+    CHECK(cap_voltage_consistent(70, 4160000) == 1, "70% at 4.160V under load is plausible (D-56)");
     CHECK(cap_voltage_consistent(20, 3700000) == 1, "20% at 3.70V is plausible");
     CHECK(cap_voltage_consistent(90, 3600000) == 0, "90% at 3.60V is rejected");
     CHECK(cap_voltage_consistent(5, 3550000) == 1, "5% at 3.55V is plausible");

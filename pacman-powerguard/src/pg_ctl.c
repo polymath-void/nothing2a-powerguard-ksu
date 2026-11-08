@@ -15,7 +15,7 @@
 #include <sys/system_properties.h>
 #include <errno.h>
 
-#define PG_VERSION   "v2.7"
+#define PG_VERSION   "v2.8"
 #define DEFAULT_MOD  "/data/adb/modules/pacman-powerguard"
 /* Persistent state lives OUTSIDE the module dir so KSU reinstall/update cannot wipe it (D-27). */
 #define PERSIST_DIR  "/data/adb/pacman-powerguard"
@@ -447,16 +447,17 @@ static int charger_present(void) {
                          st);
 }
 
-/* A Li-ion SoC is only believable if it agrees with the pack voltage. Observed failure:
- * capacity=50% at 4251 mV while the kernel gauge itself computed soc:88.18 / fg_v_soc:88.18.
- * Acting on such a value would hold or release charging at a nonsense threshold. */
+/* A Li-ion SoC is only believable if it agrees with the pack voltage.
+ * Only reject gross, impossible physics anomalies (e.g. 50% at 4.25V+ while charging, or 90% at 3.6V).
+ * Discharging packs at 4.15V-4.22V regularly read 70-75% under light load; narrow thresholds cause
+ * false-positive death loops (D-56). */
 static int cap_voltage_consistent(int cap, int voltage_uv) {
     if (cap < 0 || cap > 100) return 0;
     int mv = voltage_uv / 1000;
     if (mv <= 0) return 1;                       /* no voltage: nothing to contradict */
-    if (mv >= 4150 && cap < 75) return 0;        /* 4.15 V+ cannot be below ~75 % */
-    if (mv <= 3750 && cap > 55) return 0;        /* 3.75 V- cannot be above ~55 % */
-    if (mv <= 3650 && cap > 25) return 0;        /* 3.65 V- cannot be above ~25 % */
+    if (mv >= 4250 && cap < 55) return 0;        /* 4.25 V+ cannot physically be below ~55 % */
+    if (mv <= 3650 && cap > 60) return 0;        /* 3.65 V- cannot physically be above ~60 % */
+    if (mv <= 3500 && cap > 20) return 0;        /* 3.50 V- cannot physically be above ~20 % */
     return 1;
 }
 
@@ -1065,9 +1066,8 @@ static int run_daemon(const char *moddir) {
     int thermal_throttled = 0, thermal_bypass = 0, limit_hold = 0, unplug_ticks = 0;
     int bypass_fail = 0, applied_once = 0, thermal_degraded_logged = 0;
     int hold_ticks = 0, actuator_checked = 0, actuator_ok = 0, last_cap = -1;
-    int cap_suspect = 0, cap_suspect_logged = 0, soc_suspect_ticks = 0, soc_resets = 0;
+    int cap_suspect = 0, cap_suspect_logged = 0;
     int advisory_logged = 0;
-    time_t last_soc_reset = 0;
     ChargeState previous_state = ST_IDLE;
     int last_throttling = -1;           /* -1 = unknown (first pass) */
     unsigned int tick = 0;
@@ -1107,12 +1107,9 @@ static int run_daemon(const char *moddir) {
         int chg  = charger_present();
         int soc  = read_int("/sys/class/thermal/thermal_zone0/temp", 0);
         int cap_now = 0, volt_uv = read_int(PSY "/battery/voltage_now", 0);
-        if (read_int_ex(PSY "/battery/capacity", &cap_now) &&
-            cap_voltage_consistent(cap_now, volt_uv)) {
+        if (read_int_ex(PSY "/battery/capacity", &cap_now)) {
             last_cap = cap_now;
-            cap_suspect = 0;
-        } else if (read_int_ex(PSY "/battery/capacity", &cap_now)) {
-            cap_suspect = 1;
+            cap_suspect = !cap_voltage_consistent(cap_now, volt_uv);
         }
         int cap = (last_cap >= 0) ? last_cap : 0;
         int cap_known = (last_cap >= 0) && !cap_suspect;
@@ -1263,7 +1260,6 @@ static int run_daemon(const char *moddir) {
 
         if (!applied_once) { mark_applied(); applied_once = 1; }
         if (cap_suspect) {
-            soc_suspect_ticks++;
             if (!cap_suspect_logged) {
                 cap_suspect_logged = 1;
                 snprintf(logmsg, sizeof(logmsg),
@@ -1271,24 +1267,11 @@ static int run_daemon(const char *moddir) {
                          cap_now, volt_uv / 1000);
                 daemon_log(logmsg);
             }
-            /* Recovery is measured, not guessed: writing 1 to battery/reset re-initialises the
-             * MTK fuel gauge (observed 50%% -> 94%% on a pack at 4.23 V). Rate-limited hard. */
-            time_t now = time(NULL);
-            if (soc_suspect_ticks >= 2 && soc_resets < 4 &&
-                (last_soc_reset == 0 || now - last_soc_reset > 1800)) {
-                if (write_if_diff(PSY "/battery/reset", "1") != 1) {
-                    last_soc_reset = now;
-                    soc_resets++;
-                    snprintf(logmsg, sizeof(logmsg), "soc: gauge re-init requested (reset=1, attempt %d)", soc_resets);
-                    daemon_log(logmsg);
-                }
-            }
         } else {
             if (cap_suspect_logged) {
                 cap_suspect_logged = 0;
                 daemon_log("soc: gauge consistent again, limit active");
             }
-            soc_suspect_ticks = 0;
         }
 
         /* State-scoped control (D1/M15): on leaving a throttling profile, release the contested

@@ -102,9 +102,9 @@ proving an unplugged device never enters HOLD or THERMAL_BYPASS.
 
 The gauge itself is cross-checked: `cap_voltage_consistent()` rejects a capacity that contradicts
 the pack voltage (measured failure: `capacity=50` at 4251 mV while the kernel computed `soc:88.18`).
-When that happens the daemon logs it once, keeps the limit inactive, and requests a gauge
-re-initialisation (`battery/reset=1`, measured to restore 50 % → 94 %), rate-limited to
-4 attempts per boot and one per 30 minutes. `pg_ctl soc_fix` does the same on demand.
+When that happens the daemon logs it once and keeps the limit inactive. Zero autonomous writes to
+`battery/reset` are performed in background to prevent corrupting the fuel gauge during discharge (D-56).
+`pg_ctl soc_fix` exposes manual gauge re-initialisation on demand.
 
 ## Components & lifecycle
 

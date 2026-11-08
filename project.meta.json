@@ -12,14 +12,14 @@
   ],
   "status": "active",
   "created_at": "2026-11-07T18:33:37.893152+00:00",
-  "updated_at": "2026-11-08T01:37:43.597407+00:00",
+  "updated_at": "2026-11-08T02:42:19.655956+00:00",
   "created_by": "pcloud-agent",
   "git": {
     "has_repo": true,
     "remote_url": "",
     "branch": "main",
-    "head_commit": "37850fac3f33d7feadd25a4fc0917199b8e72933",
-    "has_uncommitted_changes": false
+    "head_commit": "672d78c26d7f6b605891ce332d5805445775646d",
+    "has_uncommitted_changes": true
   },
   "backup": {
     "enabled": true,

@@ -1,6 +1,6 @@
 id=pacman-powerguard
 name=PowerGuard (Pacman MT6886)
-version=v2.7
-versionCode=270
+version=v2.8
+versionCode=280
 author=polymath
-description=PowerGuard v2.7 (MT6886): native C daemon — state-scoped CPU/GPU/IO/VM control, thermal guard with degraded fail-safe, verified doze, AOD sleep. Charge limit is ADVISORY and writes nothing by default (battery/disable proven ineffective and harmful to the fuel gauge on this firmware).
+description=PowerGuard v2.8 (MT6886): native C daemon — state-scoped CPU/GPU/IO/VM control, thermal guard with degraded fail-safe, verified doze, AOD sleep. Zero background writes to fuel gauge or charge disable.
