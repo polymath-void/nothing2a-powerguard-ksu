@@ -1,10 +1,10 @@
 #!/system/bin/sh
-# PowerGuard install script (v2.3)
+# PowerGuard install script (v2.4)
 
-ui_print "- PowerGuard v2.3 for Pacman (MT6886 / Dimensity 7200 Pro)"
+ui_print "- PowerGuard v2.4 for Pacman (MT6886 / Dimensity 7200 Pro)"
 ui_print "- Native C daemon: zero Java VM spawns on wake/sleep; verified sysfs writes"
 ui_print "- Charge state machine: IDLE/HOLD/FULL_OVERRIDE/THERMAL_BYPASS + invariant checks"
-ui_print "- State-scoped CPU control; verified doze; AOD-aware sleep; verified uninstall restore"
+ui_print "- State-scoped CPU control; flock single instance; degraded-thermal fail-safe"
 ui_print "- Protection: Zero auto-brightness clobbering, persistent stock snapshots"
 ui_print "- Default: AUTO mode (charging->perf, screen off/AOD->sleep, awake->balanced)"
 

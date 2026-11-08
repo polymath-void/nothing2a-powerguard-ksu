@@ -119,6 +119,63 @@ static const char *tmpdir(void) {
     return (t && *t) ? t : "/data/data/com.termux/files/usr/tmp";
 }
 
+static void test_thermal_hysteresis(void) {
+    ThermalResult r;
+
+    /* Units: battery = deci-C (350 = 35.0C), SoC = milli-C (40000 = 40.0C). */
+    r = thermal_decide(429, 40000, 0);
+    CHECK(r.throttled == 0 && r.event == NULL, "42.9C does not trip");
+
+    r = thermal_decide(430, 40000, 0);
+    CHECK(r.throttled == 1 && strcmp(r.event, "trip") == 0, "43.0C trips");
+    CHECK(r.measured == 1, "trip is based on a real measurement");
+
+    r = thermal_decide(350, 70000, 0);
+    CHECK(r.throttled == 1 && strcmp(r.event, "trip") == 0, "70.0C SoC trips");
+
+    /* Hysteresis: must not clear immediately after a trip. */
+    r = thermal_decide(396, 40000, 1);
+    CHECK(r.throttled == 1 && r.event == NULL, "39.6C keeps throttling");
+    r = thermal_decide(395, 40000, 1);
+    CHECK(r.throttled == 0 && strcmp(r.event, "clear") == 0, "39.5C clears");
+
+    r = thermal_decide(350, 56001, 1);
+    CHECK(r.throttled == 1, "56.1C SoC keeps throttling");
+    r = thermal_decide(350, 56000, 1);
+    CHECK(r.throttled == 0, "56.0C SoC clears");
+
+    /* Fail-safe: no readings means no opinion (never a fake clear, never a fake trip). */
+    r = thermal_decide(0, 0, 1);
+    CHECK(r.measured == 0 && strcmp(r.event, "degraded") == 0, "unreadable sensors -> degraded");
+    CHECK(r.throttled == 1, "degraded keeps the previous state");
+    r = thermal_decide(0, 0, 0);
+    CHECK(r.throttled == 0, "degraded does not invent throttling");
+
+    /* One zone alive is enough to trip. */
+    r = thermal_decide(0, 72000, 0);
+    CHECK(r.throttled == 1 && r.measured == 1, "SoC alone can trip with battery unreadable");
+    r = thermal_decide(440, 0, 0);
+    CHECK(r.throttled == 1, "battery alone can trip");
+}
+
+static void test_instance_lock(void) {
+    char p[256];
+    snprintf(p, sizeof(p), "%s/pg_instance_test.lock", tmpdir());
+    remove(p);
+
+    int a = acquire_instance_lock(p);
+    CHECK(a >= 0, "first instance acquires the lock");
+
+    int b = acquire_instance_lock(p);
+    CHECK(b < 0, "second instance is refused while the first holds it");
+
+    if (a >= 0) close(a);
+    int c = acquire_instance_lock(p);
+    CHECK(c >= 0, "lock is re-acquirable after release");
+    if (c >= 0) close(c);
+    remove(p);
+}
+
 static void write_file(const char *path, const char *content) {
     FILE *f = fopen(path, "w");
     if (!f) { failures++; printf("FAIL cannot write %s\n", path); return; }
@@ -170,6 +227,8 @@ int main(void) {
     test_override_expiry();
     test_cap_aware_node_assertion();
     test_baseline_validation();
+    test_thermal_hysteresis();
+    test_instance_lock();
 
     printf("charge-machine: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

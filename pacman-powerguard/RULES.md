@@ -1,4 +1,4 @@
-# PowerGuard — Module Rules & Verified Interface (v2.3.1)
+# PowerGuard — Module Rules & Verified Interface (v2.4)
 
 > Device: Nothing Phone 2a (Pacman / A142), Dimensity 7200 Pro (MT6886),
 > Android 16 (SDK 36), kernel `5.15.189-android13-8`, KernelSU, A/B slot `_a`.

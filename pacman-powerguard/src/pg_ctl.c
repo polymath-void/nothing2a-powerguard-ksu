@@ -11,10 +11,11 @@
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <sys/system_properties.h>
 #include <errno.h>
 
-#define PG_VERSION   "v2.3.1"
+#define PG_VERSION   "v2.4"
 #define DEFAULT_MOD  "/data/adb/modules/pacman-powerguard"
 /* Persistent state lives OUTSIDE the module dir so KSU reinstall/update cannot wipe it (D-27). */
 #define PERSIST_DIR  "/data/adb/pacman-powerguard"
@@ -408,6 +409,34 @@ static ChargeState charge_decide(const ChargeInput *in) {
         else if (in->prev == ST_HOLD && in->cap > in->resume) hold = 1;
     }
     return hold ? ST_HOLD : ST_IDLE;
+}
+
+/* Thermal hysteresis as a pure function. Inputs: battery deci-C, SoC milli-C, previous
+ * state. Unreadable sensors read as <=0 and are treated as "no measurement", never as 0 C
+ * (the old inline logic silently disabled the guard when a node was missing). */
+typedef struct {
+    int throttled;       /* new state */
+    int measured;        /* at least one zone produced a real reading */
+    const char *event;   /* "trip" | "clear" | "degraded" | NULL */
+} ThermalResult;
+
+static ThermalResult thermal_decide(int batt_dc, int soc_mc, int throttled) {
+    ThermalResult r = { throttled, (batt_dc > 0 || soc_mc > 0), NULL };
+    if (!r.measured) {
+        r.event = "degraded";        /* no opinion: keep state, never fake a clear */
+        return r;
+    }
+    if (throttled) {
+        int batt_cool = (batt_dc <= 0) || (batt_dc <= 395);
+        int soc_cool  = (soc_mc  <= 0) || (soc_mc  <= 56000);
+        if (batt_cool && soc_cool) { r.throttled = 0; r.event = "clear"; }
+        return r;
+    }
+    if ((batt_dc > 0 && batt_dc >= 430) || (soc_mc > 0 && soc_mc >= 70000)) {
+        r.throttled = 1;
+        r.event = "trip";
+    }
+    return r;
 }
 
 /* Cap-honored assertion: a frequency cap clamped *lower* by the kernel is still enforced. */
@@ -909,6 +938,24 @@ static void mark_applied(void) {
     fclose(f);
 }
 
+/* Single-instance lock (flock). The pidfile alone was racy: two starts could both pass the
+ * check, and a reused PID running any `pg_ctl <cmd>` blocked a legitimate start. Returns the
+ * open fd (held for the process lifetime) or -1 when another instance owns the lock. */
+static int acquire_instance_lock(const char *path) {
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (fd < 0) return -1;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (ftruncate(fd, 0) == 0) {
+        char b[32];
+        int n = snprintf(b, sizeof(b), "%d\n", (int)getpid());
+        if (n > 0) { ssize_t w = write(fd, b, (size_t)n); (void)w; }
+    }
+    return fd;
+}
+
 static void on_stop_signal(int sig) {
     (void)sig;
     g_stop = 1;         /* handler is async-signal-safe: flag only, no stdio */
@@ -935,18 +982,13 @@ static int run_daemon(const char *moddir) {
     signal(SIGINT,  on_stop_signal);
     signal(SIGHUP,  on_stop_signal);
 
-    /* Single-instance lock check */
-    char old_pid_str[32];
-    if (safe_read(pidfile, old_pid_str, sizeof(old_pid_str)) == 0) {
-        int old_pid = atoi(old_pid_str);
-        if (old_pid > 1 && old_pid != (int)getpid()) {
-            char cmdline_path[64], cmdline[128];
-            snprintf(cmdline_path, sizeof(cmdline_path), "/proc/%d/cmdline", old_pid);
-            if (safe_read(cmdline_path, cmdline, sizeof(cmdline)) == 0 &&
-                strstr(cmdline, "pg_ctl") != NULL) {
-                return 0;
-            }
-        }
+    /* Single-instance lock (D-47): flock is authoritative; the pidfile stays for tooling. */
+    char lockfile[256];
+    snprintf(lockfile, sizeof(lockfile), "%s/state/daemon.lock", moddir);
+    int lockfd = acquire_instance_lock(lockfile);
+    if (lockfd < 0) {
+        daemon_log("daemon: another instance holds the lock, exiting");
+        return 0;
     }
 
     FILE *pf = fopen(pidfile, "w");
@@ -968,7 +1010,7 @@ static int run_daemon(const char *moddir) {
     char last_eff[32] = "";
     char last_key[128] = "";
     int thermal_throttled = 0, thermal_bypass = 0, limit_hold = 0, unplug_ticks = 0;
-    int bypass_fail = 0, applied_once = 0;
+    int bypass_fail = 0, applied_once = 0, thermal_degraded_logged = 0;
     ChargeState previous_state = ST_IDLE;
     int last_throttling = -1;           /* -1 = unknown (first pass) */
     unsigned int tick = 0;
@@ -1013,17 +1055,18 @@ static int run_daemon(const char *moddir) {
          * Battery: Trip >= 43.0C (430 deci-C), Clear <= 39.5C (395 deci-C)
          * SoC Die: Trip >= 70.0C (70000 milli-C), Clear <= 56.0C (56000 milli-C)
          */
-        if (thermal_throttled) {
-            int batt_cool = (temp <= 0 || temp <= 395);
-            int soc_cool = (soc <= 0 || soc <= 56000);
-            if (batt_cool && soc_cool) {
-                thermal_throttled = 0;
-                snprintf(logmsg, sizeof(logmsg), "thermal: cleared (batt=%d soc=%d)", temp, soc);
+        ThermalResult tr = thermal_decide(temp, soc, thermal_throttled);
+        thermal_throttled = tr.throttled;
+        if (tr.event && strcmp(tr.event, "degraded") == 0) {
+            if (!thermal_degraded_logged) {
+                thermal_degraded_logged = 1;
+                snprintf(logmsg, sizeof(logmsg), "thermal: sensors unreadable (batt=%d soc=%d) — guard held, no bypass", temp, soc);
                 daemon_log(logmsg);
             }
-        } else if (temp >= 430 || soc >= 70000) {
-            thermal_throttled = 1;
-            snprintf(logmsg, sizeof(logmsg), "thermal: tripped (batt=%d soc=%d chg=%d)", temp, soc, chg);
+        } else if (tr.event) {
+            thermal_degraded_logged = 0;
+            snprintf(logmsg, sizeof(logmsg), "thermal: %s (batt=%d soc=%d chg=%d)",
+                     strcmp(tr.event, "trip") == 0 ? "tripped" : "cleared", temp, soc, chg);
             daemon_log(logmsg);
         }
         /* Engage on trip, or if the charger is plugged in while already hot. */
@@ -1061,7 +1104,7 @@ static int run_daemon(const char *moddir) {
 
         ChargeInput cin = {
             .cc_on = cc.on, .limit = cc.limit, .resume = cc.resume,
-            .cap = cap, .chg = chg, .thermal = thermal_throttled,
+            .cap = cap, .chg = chg, .thermal = (thermal_throttled && tr.measured),
             .full_override = full, .status_full = status_full, .prev = previous_state,
         };
         ChargeState state = charge_decide(&cin);

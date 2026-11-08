@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# PowerGuard v2.3.1 — read-only self-test / health check (D-39 rewrite)
+# PowerGuard v2.4 — read-only self-test / health check (D-39 rewrite)
 #
 # Design rules for this file:
 #   * It NEVER mutates state: no settings put, no device_config put, no sysfs write,
@@ -21,14 +21,14 @@ pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1${2:+ ($2)}"; FAIL=$((FAIL + 1)); }
 warn() { echo "WARN $1${2:+ ($2)}"; WARN=$((WARN + 1)); }
 
-echo "=== PowerGuard v2.3.1 self-test (read-only) ==="
+echo "=== PowerGuard v2.4 self-test (read-only) ==="
 
 # ---- 1. binary ---------------------------------------------------------------
 if [ -x "$BIN" ]; then
     pass "binary executable"
     ver=$("$BIN" status "$MODDIR" 2>/dev/null | head -1)
     case "$ver" in
-        *v2.3*) pass "version reported: $ver" ;;
+        *v2.4*) pass "version reported: $ver" ;;
         *) fail "version mismatch" "$ver" ;;
     esac
 else

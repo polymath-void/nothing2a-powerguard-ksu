@@ -1,4 +1,4 @@
-# ARCHITECTURE — PowerGuard (v2.3.1)
+# ARCHITECTURE — PowerGuard (v2.4)
 
 Device binding: Nothing Phone 2a `Pacman`/A142 · MT6886 Dimensity 7200 Pro ·
 Android 16 (SDK 36) · kernel `5.15.189-android13-8` · KernelSU (uid 0, `u:r:ksu:s0`) ·
@@ -77,7 +77,7 @@ INVARIANT (asserted after every verified write):
 ```
 
 `charge_decide()` and `override_expiry_reason()` are pure functions with no filesystem or
-global state, covered by `tests/test_charge_machine.c` — 439 checks including 429 combinations
+global state, covered by `tests/test_charge_machine.c` — 455 checks including 429 combinations
 proving an unplugged device never enters HOLD or THERMAL_BYPASS.
 
 ## Components & lifecycle
