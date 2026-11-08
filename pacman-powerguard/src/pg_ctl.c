@@ -15,7 +15,7 @@
 #include <sys/system_properties.h>
 #include <errno.h>
 
-#define PG_VERSION   "v2.4"
+#define PG_VERSION   "v2.5"
 #define DEFAULT_MOD  "/data/adb/modules/pacman-powerguard"
 /* Persistent state lives OUTSIDE the module dir so KSU reinstall/update cannot wipe it (D-27). */
 #define PERSIST_DIR  "/data/adb/pacman-powerguard"
@@ -26,6 +26,7 @@
 #define PG_LOG_MAX   (512 * 1024)
 #define PG_DOZE_STATE PERSIST_DIR "/.doze_state"
 #define PG_BASELINE_MARK PERSIST_DIR "/.hw_saved"
+#define PG_ACTUATOR_STATE PERSIST_DIR "/.actuator_state"
 
 /* Set by SIGTERM/SIGINT/SIGHUP; checked at the top of every daemon iteration (D-37). */
 static volatile sig_atomic_t g_stop = 0;
@@ -69,6 +70,20 @@ static void copy_str(char *dst, size_t n, const char *src) {
 static int read_int(const char *path, int def) {
     char b[32];
     return (safe_read(path, b, sizeof(b)) == 0) ? atoi(b) : def;
+}
+
+/* Returns 1 only when a real value was read. sysfs reads can transiently return nothing
+ * while the power_supply core is firing uevents (observed on battery/capacity), and a
+ * fabricated default flipped the charge state machine every tick. */
+static int read_int_ex(const char *path, int *out) {
+    char b[32];
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (safe_read(path, b, sizeof(b)) == 0 && b[0] != '\0') {
+            *out = atoi(b);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /*
@@ -409,6 +424,27 @@ static ChargeState charge_decide(const ChargeInput *in) {
         else if (in->prev == ST_HOLD && in->cap > in->resume) hold = 1;
     }
     return hold ? ST_HOLD : ST_IDLE;
+}
+
+/* Charger presence (D-49). Measured: this device charges over a USB-PD PPS path where
+ * `usb/online` stays 0 while `primary_chg/online` is 5 and `battery/status` is "Charging".
+ * The framework itself reports "AC powered: true" in `dumpsys battery`. Using usb/online
+ * alone made the charge limit, the thermal bypass and the charging profile unreachable. */
+static int presence_from(int usb, int primary, int ac, int dc, int wireless, const char *status) {
+    if (primary != 0 || usb == 1 || ac == 1 || dc == 1 || wireless == 1) return 1;
+    if (status && (strcmp(status, "Charging") == 0 || strcmp(status, "Full") == 0)) return 1;
+    return 0;
+}
+
+static int charger_present(void) {
+    char st[32] = "";
+    safe_read(PSY "/battery/status", st, sizeof(st));
+    return presence_from(read_int(PSY "/usb/online", 0),
+                         read_int(PSY "/primary_chg/online", 0),
+                         read_int(PSY "/ac/online", 0),
+                         read_int(PSY "/dc/online", 0),
+                         read_int(PSY "/wireless/online", 0),
+                         st);
 }
 
 /* Thermal hysteresis as a pure function. Inputs: battery deci-C, SoC milli-C, previous
@@ -868,7 +904,7 @@ static int cmd_action(int argc, char **argv, const char *moddir) {
 
     int temp = read_int(PSY "/battery/temp", 0);
     int soc = read_int("/sys/class/thermal/thermal_zone0/temp", 0);
-    int chg = read_int(PSY "/usb/online", 0);
+    int chg = charger_present();
     int cap = read_int(PSY "/battery/capacity", -1);
     ChargeCfg cc;
     read_charge_cfg(&cc);
@@ -1011,6 +1047,7 @@ static int run_daemon(const char *moddir) {
     char last_key[128] = "";
     int thermal_throttled = 0, thermal_bypass = 0, limit_hold = 0, unplug_ticks = 0;
     int bypass_fail = 0, applied_once = 0, thermal_degraded_logged = 0;
+    int hold_ticks = 0, actuator_checked = 0, actuator_ok = 0, last_cap = -1;
     ChargeState previous_state = ST_IDLE;
     int last_throttling = -1;           /* -1 = unknown (first pass) */
     unsigned int tick = 0;
@@ -1047,9 +1084,12 @@ static int run_daemon(const char *moddir) {
         int is_auto = (strcmp(mode, "auto") == 0);
 
         int temp = read_int(PSY "/battery/temp", 0);
-        int chg  = read_int(PSY "/usb/online", 0);
+        int chg  = charger_present();
         int soc  = read_int("/sys/class/thermal/thermal_zone0/temp", 0);
-        int cap  = read_int(PSY "/battery/capacity", 50);
+        int cap_now = 0;
+        if (read_int_ex(PSY "/battery/capacity", &cap_now)) last_cap = cap_now;
+        int cap = (last_cap >= 0) ? last_cap : 0;
+        int cap_known = (last_cap >= 0);
 
         /* Multi-Zone Thermal Hysteresis:
          * Battery: Trip >= 43.0C (430 deci-C), Clear <= 39.5C (395 deci-C)
@@ -1103,8 +1143,8 @@ static int run_daemon(const char *moddir) {
         }
 
         ChargeInput cin = {
-            .cc_on = cc.on, .limit = cc.limit, .resume = cc.resume,
-            .cap = cap, .chg = chg, .thermal = (thermal_throttled && tr.measured),
+            .cc_on = cc.on && cap_known, .limit = cc.limit, .resume = cc.resume,
+            .cap = cap_known ? cap : 0, .chg = chg, .thermal = (thermal_throttled && tr.measured),
             .full_override = full, .status_full = status_full, .prev = previous_state,
         };
         ChargeState state = charge_decide(&cin);
@@ -1122,6 +1162,33 @@ static int run_daemon(const char *moddir) {
         thermal_bypass = (state == ST_THERMAL_BYPASS);
 
         int want_bypass = (state == ST_HOLD || state == ST_THERMAL_BYPASS);
+        /* Actuator verification: with bypass held, charging must actually stop. Measured on this
+         * firmware, `battery/disable=1` is accepted but ignored under USB-PD PPS — so the module
+         * proves it instead of claiming it. */
+        if (want_bypass) {
+            if (hold_ticks < 1000) hold_ticks++;
+            if (!actuator_checked && hold_ticks >= 5) {
+                char ast[32] = "";
+                safe_read(PSY "/battery/status", ast, sizeof(ast));
+                int cur = read_int(PSY "/battery/current_now", 0);
+                actuator_checked = 1;
+                actuator_ok = (strcmp(ast, "Charging") != 0) || (cur <= 0);
+                FILE *af = fopen(PG_ACTUATOR_STATE, "w");
+                if (af) {
+                    fprintf(af, "%s boot=%s epoch=%ld status=%s current=%d\n",
+                            actuator_ok ? "verified" : "INEFFECTIVE",
+                            g_boot_id, (long)time(NULL), ast[0] ? ast : "?", cur);
+                    fclose(af);
+                }
+                if (actuator_ok) daemon_log("charge: actuator verified (charging stopped while hold requested)");
+                else daemon_log("charge: WARN actuator INEFFECTIVE — battery/disable is ignored by this firmware; protection NOT claimed");
+            }
+        } else {
+            hold_ticks = 0;
+            actuator_checked = 0;
+            actuator_ok = 0;
+        }
+
         if (apply_charge_bypass(want_bypass ? "1" : "0") != 0) {
             if (!bypass_fail) {
                 bypass_fail = 1;
@@ -1221,6 +1288,14 @@ static void print_baseline_state(void) {
            boot[0] ? " boot=" : "", boot);
 }
 
+/* Actuator verdict written by the daemon after verifying that charging actually stopped. */
+static void print_actuator_state(void) {
+    char buf[96] = "";
+    if (safe_read(PG_ACTUATOR_STATE, buf, sizeof(buf)) != 0) { printf("actuator=unproven"); return; }
+    if (strncmp(buf, "verified", 8) == 0) printf("actuator=verified(%s)", buf);
+    else printf("actuator=INEFFECTIVE(%s)", buf);
+}
+
 /* Doze status comes from the verified-apply marker written by common.sh (no JVM in status). */
 static void print_doze_state(void) {
     char buf[64] = "";
@@ -1250,9 +1325,10 @@ static int cmd_status(const char *moddir) {
            : "caps-only (sugov+cpuset owned by vendor perf HAL / system_server)");
     printf("battery=%d%% temp=%d.%dC soc=%d.%dC charger=%d bypass(disable)=%d\n",
            read_int(PSY "/battery/capacity", -1), temp / 10, abs(temp % 10),
-           soc / 1000, abs((soc % 1000) / 100), read_int(PSY "/usb/online", 0), read_int(BYPASS, -1));
+           soc / 1000, abs((soc % 1000) / 100), charger_present(), read_int(BYPASS, -1));
     print_baseline_state();
     print_doze_state();
+    print_actuator_state();
     printf("\n");
     printf("charge: limit=%s %d/%d full_once=%d", cc.on ? "on" : "off", cc.limit, cc.resume,
            access(CHARGE_FULL, F_OK) == 0);
