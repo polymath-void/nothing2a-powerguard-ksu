@@ -3,4 +3,4 @@ name=PowerGuard (Pacman MT6886)
 version=v2.6
 versionCode=260
 author=polymath
-description=PowerGuard v2.5 (MT6886): native C daemon, charge state machine with runtime actuator verification (reports INEFFECTIVE instead of faking protection), thermal guard, verified doze, AOD sleep. CPU/IO/VM control state-scoped.
+description=PowerGuard v2.6 (MT6886): native C daemon — state-scoped CPU/GPU/IO/VM control, thermal guard with degraded fail-safe, verified doze, AOD-aware sleep. Charge limit is ADVISORY: the daemon verifies the actuator at runtime and reports INEFFECTIVE instead of claiming protection.

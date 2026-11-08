@@ -852,7 +852,7 @@ static int toggle_full_charge(void) {
             return 1;
         }
         daemon_log("action: immediate full charge engaged");
-        printf("\n>>> Immediate Full Charge: ENGAGED! Will charge to 100%% (one-shot override)\n");
+        printf("\n>>> Immediate Full Charge: flagged (advisory — actuator unverified on this firmware)\n");
     }
     return 0;
 }
@@ -931,14 +931,15 @@ static int cmd_action(int argc, char **argv, const char *moddir) {
     printf(" Battery / Temp : %d%% | %d.%dC (Battery) | %d.%dC (SoC)\n",
            cap, temp / 10, abs(temp % 10), soc / 1000, abs((soc % 1000) / 100));
     printf(" Power Source   : %s\n", chg ? "PLUGGED IN (Charging/Bypass)" : "DISCHARGING (Battery)");
-    printf(" Charge Limit   : %s (%d%% stop / %d%% resume) | Override: %s\n",
-           cc.on ? "ACTIVE" : "OFF", cc.limit, cc.resume, full_override ? "100% ONE-SHOT ON" : "OFF");
+    printf(" Charge Limit   : %s (%d%% stop / %d%% resume) | ADVISORY | Override: %s\n",
+           cc.on ? "ON" : "OFF", cc.limit, cc.resume, full_override ? "100% ONE-SHOT ON" : "OFF");
     printf(" Thermal Guard  : %s\n", (temp >= 430 || soc >= 70000) ? "THROTTLED" : "NORMAL (OK)");
     printf("====================================================\n");
     printf(" Select Action:\n");
     printf("   [1] Advance Profile Cycle (auto -> batt -> bal -> perf)\n");
     printf("   [2] Toggle Immediate Full Charge (100%% One-Shot Cycle)\n");
-    printf("   [3] Toggle Charge Protection Limit (%s)\n", cc.on ? "Turn OFF" : "Turn ON 80/75%");
+    printf("   [3] Toggle Charge Limit (%s) [ADVISORY — not enforced on this firmware]\n",
+           cc.on ? "Turn OFF" : "Turn ON 80/75%");
     printf("   [4] Hardware Drift Audit (Live Kernel Sysfs vs Target)\n");
     printf("   [5] Exit / Status Only\n");
     printf("----------------------------------------------------\n");
@@ -1061,7 +1062,8 @@ static int run_daemon(const char *moddir) {
     int thermal_throttled = 0, thermal_bypass = 0, limit_hold = 0, unplug_ticks = 0;
     int bypass_fail = 0, applied_once = 0, thermal_degraded_logged = 0;
     int hold_ticks = 0, actuator_checked = 0, actuator_ok = 0, last_cap = -1;
-    int cap_suspect = 0, cap_suspect_logged = 0;
+    int cap_suspect = 0, cap_suspect_logged = 0, soc_suspect_ticks = 0, soc_resets = 0;
+    time_t last_soc_reset = 0;
     ChargeState previous_state = ST_IDLE;
     int last_throttling = -1;           /* -1 = unknown (first pass) */
     unsigned int tick = 0;
@@ -1246,15 +1248,33 @@ static int run_daemon(const char *moddir) {
         }
 
         if (!applied_once) { mark_applied(); applied_once = 1; }
-        if (cap_suspect && !cap_suspect_logged) {
-            cap_suspect_logged = 1;
-            snprintf(logmsg, sizeof(logmsg),
-                     "soc: gauge inconsistent (capacity=%d%% voltage=%dmV) — limit inactive until plausible",
-                     cap_now, volt_uv / 1000);
-            daemon_log(logmsg);
-        } else if (!cap_suspect && cap_suspect_logged) {
-            cap_suspect_logged = 0;
-            daemon_log("soc: gauge consistent again, limit active");
+        if (cap_suspect) {
+            soc_suspect_ticks++;
+            if (!cap_suspect_logged) {
+                cap_suspect_logged = 1;
+                snprintf(logmsg, sizeof(logmsg),
+                         "soc: gauge inconsistent (capacity=%d%% voltage=%dmV) — limit inactive",
+                         cap_now, volt_uv / 1000);
+                daemon_log(logmsg);
+            }
+            /* Recovery is measured, not guessed: writing 1 to battery/reset re-initialises the
+             * MTK fuel gauge (observed 50%% -> 94%% on a pack at 4.23 V). Rate-limited hard. */
+            time_t now = time(NULL);
+            if (soc_suspect_ticks >= 2 && soc_resets < 4 &&
+                (last_soc_reset == 0 || now - last_soc_reset > 1800)) {
+                if (write_if_diff(PSY "/battery/reset", "1") != 1) {
+                    last_soc_reset = now;
+                    soc_resets++;
+                    snprintf(logmsg, sizeof(logmsg), "soc: gauge re-init requested (reset=1, attempt %d)", soc_resets);
+                    daemon_log(logmsg);
+                }
+            }
+        } else {
+            if (cap_suspect_logged) {
+                cap_suspect_logged = 0;
+                daemon_log("soc: gauge consistent again, limit active");
+            }
+            soc_suspect_ticks = 0;
         }
 
         /* State-scoped control (D1/M15): on leaving a throttling profile, release the contested
@@ -1281,8 +1301,8 @@ static int run_daemon(const char *moddir) {
             }
             char lim[48], desc[320];
             if (!cc.on) snprintf(lim, sizeof(lim), "limit off");
-            else snprintf(lim, sizeof(lim), "limit %d/%d%%%s", cc.limit, cc.resume,
-                          full ? " (full once)" : limit_hold ? " (holding)" : "");
+            else snprintf(lim, sizeof(lim), "limit %d/%d%% (advisory)%s", cc.limit, cc.resume,
+                          full ? " (full once)" : limit_hold ? " [holding]" : "");
             snprintf(desc, sizeof(desc),
                      "%s %s%s | %d%% %d.%dC%s | %s | %s | Action = menu",
                      is_auto ? "auto:" : "manual:", eff,
@@ -1360,7 +1380,8 @@ static int cmd_status(const char *moddir) {
     print_doze_state();
     print_actuator_state();
     printf("\n");
-    printf("charge: limit=%s %d/%d full_once=%d", cc.on ? "on" : "off", cc.limit, cc.resume,
+    printf("note: charge limit is advisory on this firmware — see actuator= above\n");
+    printf("charge: limit=%s %d/%d ADVISORY full_once=%d", cc.on ? "on" : "off", cc.limit, cc.resume,
            access(CHARGE_FULL, F_OK) == 0);
     kv_get(rt, "hold", v, sizeof(v));    printf(" hold=%s", v[0] ? v : "?");
     kv_get(rt, "thermal", v, sizeof(v)); printf(" thermal=%s", v[0] ? v : "?");
@@ -1383,6 +1404,7 @@ static void print_usage(const char *prog) {
                     "  apply_cpusets <bg> <sys> Apply cpusets for background & sys-bg\n"
                     "  charge_bypass <0|1>      Control battery charge bypass (disable charging)\n"
                     "  release                  Release sugov+cpuset to baseline (recovery)\n"
+                    "  soc_fix                  Re-initialise the fuel gauge (battery/reset=1)\n"
                     "  apply_gpu <khz>          Apply GPU cust upbound freq\n"
                     "  apply_io <kb>            Apply read_ahead_kb to /sys/block/sd*\n"
                     "  apply_vm <exp> <wb> <ratio> <swap> Apply VM tunables\n"
@@ -1448,6 +1470,19 @@ int main(int argc, char **argv) {
     } else if (strcmp(cmd, "apply_cpusets") == 0) {
         if (argc < 4) return 1;
         apply_cpusets(argv[2], argv[3]);
+        return 0;
+    } else if (strcmp(cmd, "soc_fix") == 0) {
+        char b[32] = "";
+        safe_read(PSY "/battery/capacity", b, sizeof(b));
+        printf("soc_fix: capacity before = %s%%\n", b[0] ? b : "?");
+        if (write_if_diff(PSY "/battery/reset", "1") == 1) {
+            fprintf(stderr, "soc_fix: battery/reset not writable\n");
+            return 1;
+        }
+        sleep(4);
+        b[0] = '\0';
+        safe_read(PSY "/battery/capacity", b, sizeof(b));
+        printf("soc_fix: capacity after  = %s%%\n", b[0] ? b : "?");
         return 0;
     } else if (strcmp(cmd, "release") == 0) {
         int rel = release_contested();

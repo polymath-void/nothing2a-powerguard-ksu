@@ -63,7 +63,27 @@ A/B slot `_a` · bootloader unlocked.
 12. **Persistent state outside `$MODDIR`** at `/data/adb/pacman-powerguard/`, so a module
     update cannot wipe the baseline.
 
-## Charge policy state machine (v2.3)
+## Charge policy — ADVISORY (v2.6)
+
+**Measured on this firmware: the charge limit cannot be enforced.**
+- `battery/disable=1` is accepted but charging continued at 0.9–1.4 A for 45 s.
+- `primary_chg/input_current_limit=100` is accepted but the current did not change for 30 s.
+- `aw32280-standalone/*` and `/sys/devices/platform/charger/{Charging_mode,High_voltage_chg_enable,
+  Thermal_throttle}` are not writable even as root (USB-PD PPS path).
+
+Therefore the state machine below runs, but its effect is **verified at runtime** (after 5 ticks in
+HOLD the daemon checks `status`/`current_now`) and reported honestly:
+
+```
+actuator=verified | INEFFECTIVE   (in `pg_ctl status`)
+note: charge limit is advisory on this firmware
+```
+
+The 80 % limit is *advisory*: the module will not claim protection it cannot prove. Restore/telemetry
+(`charge.conf`, override flag, thermal bypass state) stay intact so the feature works the moment a
+firmware exposes a real actuator.
+
+## Charge policy state machine
 
 ```
 IDLE            charging allowed (or discharged below resume)
@@ -77,8 +97,14 @@ INVARIANT (asserted after every verified write):
 ```
 
 `charge_decide()` and `override_expiry_reason()` are pure functions with no filesystem or
-global state, covered by `tests/test_charge_machine.c` — 455 checks including 429 combinations
+global state, covered by `tests/test_charge_machine.c` — 472 checks including 429 combinations
 proving an unplugged device never enters HOLD or THERMAL_BYPASS.
+
+The gauge itself is cross-checked: `cap_voltage_consistent()` rejects a capacity that contradicts
+the pack voltage (measured failure: `capacity=50` at 4251 mV while the kernel computed `soc:88.18`).
+When that happens the daemon logs it once, keeps the limit inactive, and requests a gauge
+re-initialisation (`battery/reset=1`, measured to restore 50 % → 94 %), rate-limited to
+4 attempts per boot and one per 30 minutes. `pg_ctl soc_fix` does the same on demand.
 
 ## Components & lifecycle
 

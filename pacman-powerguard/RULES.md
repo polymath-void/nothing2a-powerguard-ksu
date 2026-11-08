@@ -38,7 +38,12 @@
 14. **Persistent state outside `$MODDIR`** at `/data/adb/pacman-powerguard/`.
 15. **Uninstall must be verified.** Retry the framework restore (5×10 s with `settings get`
     comparison) and delete the state directory only after verification; otherwise keep it.
-16. **Gates before packaging:** `clang -Werror` clean, `sh -n` on every script, python suite
+16. **No unenforceable promise.** The charge limit is ADVISORY on firmware where the actuator is
+    unverified; the daemon must report `actuator=verified|INEFFECTIVE` and never claim protection.
+17. **Plausible SoC only.** Never act on a capacity that contradicts the pack voltage
+    (`cap_voltage_consistent`). A divergence is logged once and triggers a rate-limited gauge
+    re-init (`battery/reset=1`), not a state change.
+18. **Gates before packaging:** `clang -Werror` clean, `sh -n` on every script, python suite
     green, and `tests/test_charge_machine.c` green (`scripts/build.sh` enforces all four).
 
 ## Verified Interface Table (live-probed, root, 2026-11-08)
