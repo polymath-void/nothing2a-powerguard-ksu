@@ -38,21 +38,36 @@ echo "[4/4] Packaging KernelSU module ($ZIP_OUT)..."
 rm -f "$ZIP_OUT"
 (
     cd "$MOD_DIR"
-    zip -r9 -q "$ZIP_OUT" \
-        module.prop \
-        customize.sh \
-        post-fs-data.sh \
-        service.sh \
-        daemon.sh \
-        action.sh \
-        uninstall.sh \
-        common.sh \
-        _selftest.sh \
-        ARCHITECTURE.md \
-        DEFECTS.md \
-        RULES.md \
-        bin/pg_ctl \
+    FILES=(
+        module.prop
+        customize.sh
+        post-fs-data.sh
+        service.sh
+        daemon.sh
+        action.sh
+        uninstall.sh
+        common.sh
+        _selftest.sh
+        ARCHITECTURE.md
+        DEFECTS.md
+        RULES.md
+        bin/pg_ctl
         src/pg_ctl.c
+    )
+    if command -v zip >/dev/null 2>&1; then
+        zip -r9 -q "$ZIP_OUT" "${FILES[@]}"
+    else
+        python3 - "$ZIP_OUT" "${FILES[@]}" <<'PY'
+import os, sys, zipfile
+out, files = sys.argv[1], sys.argv[2:]
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    for f in files:
+        zi = zipfile.ZipInfo.from_file(f, f)
+        zi.external_attr = (os.stat(f).st_mode & 0xFFFF) << 16
+        with open(f, "rb") as src:
+            zf.writestr(zi, src.read())
+PY
+    fi
 )
 echo "Build & packaging complete: $ZIP_OUT ($(du -h "$ZIP_OUT" | cut -f1))"
 

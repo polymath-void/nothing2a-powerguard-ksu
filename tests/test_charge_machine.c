@@ -40,39 +40,92 @@ static void test_thermal_hysteresis(void) {
     ThermalResult r;
 
     /* Units: battery = deci-C (350 = 35.0C), SoC = milli-C (40000 = 40.0C). */
-    r = thermal_decide(429, 40000, 0);
+    r = thermal_decide_3(429, 40000, 0, 0);
     CHECK(r.throttled == 0 && r.event == NULL, "42.9C does not trip");
 
-    r = thermal_decide(430, 40000, 0);
+    r = thermal_decide_3(430, 40000, 0, 0);
     CHECK(r.throttled == 1 && strcmp(r.event, "trip") == 0, "43.0C trips");
     CHECK(r.measured == 1, "trip is based on a real measurement");
 
-    r = thermal_decide(350, 70000, 0);
+    r = thermal_decide_3(350, 70000, 0, 0);
     CHECK(r.throttled == 1 && strcmp(r.event, "trip") == 0, "70.0C SoC trips");
 
     /* Hysteresis: must not clear immediately after a trip. */
-    r = thermal_decide(396, 40000, 1);
+    r = thermal_decide_3(396, 40000, 0, 1);
     CHECK(r.throttled == 1 && r.event == NULL, "39.6C keeps throttling");
-    r = thermal_decide(395, 40000, 1);
+    r = thermal_decide_3(395, 40000, 0, 1);
     CHECK(r.throttled == 0 && strcmp(r.event, "clear") == 0, "39.5C clears");
 
-    r = thermal_decide(350, 56001, 1);
+    r = thermal_decide_3(350, 56001, 0, 1);
     CHECK(r.throttled == 1, "56.1C SoC keeps throttling");
-    r = thermal_decide(350, 56000, 1);
+    r = thermal_decide_3(350, 56000, 0, 1);
     CHECK(r.throttled == 0, "56.0C SoC clears");
 
     /* Fail-safe: no readings means no opinion (never a fake clear, never a fake trip). */
-    r = thermal_decide(0, 0, 1);
+    r = thermal_decide_3(0, 0, 0, 1);
     CHECK(r.measured == 0 && strcmp(r.event, "degraded") == 0, "unreadable sensors -> degraded");
     CHECK(r.throttled == 1, "degraded keeps the previous state");
-    r = thermal_decide(0, 0, 0);
+    r = thermal_decide_3(0, 0, 0, 0);
     CHECK(r.throttled == 0, "degraded does not invent throttling");
 
     /* One zone alive is enough to trip. */
-    r = thermal_decide(0, 72000, 0);
+    r = thermal_decide_3(0, 72000, 0, 0);
     CHECK(r.throttled == 1 && r.measured == 1, "SoC alone can trip with battery unreadable");
-    r = thermal_decide(440, 0, 0);
+    r = thermal_decide_3(440, 0, 0, 0);
     CHECK(r.throttled == 1, "battery alone can trip");
+
+    /* 3-zone skin (shell_max) hysteresis: trip >= 45.0C, clear <= 41.5C. */
+    r = thermal_decide_3(350, 40000, 44999, 0);
+    CHECK(r.throttled == 0 && r.event == NULL, "44.9C skin does not trip");
+    r = thermal_decide_3(350, 40000, 45000, 0);
+    CHECK(r.throttled == 1 && strcmp(r.event, "trip") == 0, "45.0C skin trips");
+    r = thermal_decide_3(350, 40000, 41501, 1);
+    CHECK(r.throttled == 1 && r.event == NULL, "41.501C skin keeps throttling");
+    r = thermal_decide_3(350, 40000, 41500, 1);
+    CHECK(r.throttled == 0 && strcmp(r.event, "clear") == 0, "41.5C skin clears");
+}
+
+static void test_thermal_zone_resolution(void) {
+    char root[256], z0[288], z9[288], p0[320], p9[320], out[288];
+    snprintf(root, sizeof(root), "%s/pg_tz_test", tmpdir());
+    snprintf(z0, sizeof(z0), "%s/thermal_zone0", root);
+    snprintf(z9, sizeof(z9), "%s/thermal_zone9", root);
+    mkdir(root, 0755);
+    mkdir(z0, 0755);
+    mkdir(z9, 0755);
+    snprintf(p0, sizeof(p0), "%s/type", z0);
+    snprintf(p9, sizeof(p9), "%s/type", z9);
+    FILE *f0 = fopen(p0, "w"); if (f0) { fputs("battery\n", f0); fclose(f0); }
+    FILE *f9 = fopen(p9, "w"); if (f9) { fputs("soc_max\n", f9); fclose(f9); }
+
+    CHECK(resolve_thermal_zone_in(root, "soc_max", out, sizeof(out)) == 0, "resolves soc_max in zone9");
+    CHECK(strstr(out, "thermal_zone9/temp") != NULL, "matched zone9 temp path");
+    CHECK(resolve_thermal_zone_in(root, "nonexistent", out, sizeof(out)) == 1, "missing type returns 1");
+
+    remove(p0); remove(p9); rmdir(z0); rmdir(z9); rmdir(root);
+}
+
+static void test_set_description_self_heal(void) {
+    char mdir[256], mprop[288], lck[288], buf[1024];
+    snprintf(mdir, sizeof(mdir), "%s/pg_modprop_test", tmpdir());
+    snprintf(mprop, sizeof(mprop), "%s/module.prop", mdir);
+    snprintf(lck, sizeof(lck), "%s/.module_prop.lock", mdir);
+    mkdir(mdir, 0755);
+
+    /* Simulate truncated module.prop with only description= */
+    FILE *f = fopen(mprop, "w");
+    if (f) { fputs("description=stale\n", f); fclose(f); }
+    set_description(mdir, "auto: balanced | 80% 30.0C battery | thermal ok");
+
+    FILE *r = fopen(mprop, "r");
+    size_t n = r ? fread(buf, 1, sizeof(buf) - 1, r) : 0;
+    if (r) fclose(r);
+    buf[n] = '\0';
+    CHECK(strstr(buf, "id=pacman-powerguard\n") != NULL, "self-heals missing id=");
+    CHECK(strstr(buf, "name=PowerGuard (Pacman MT6886)\n") != NULL, "self-heals missing name=");
+    CHECK(strstr(buf, "description=auto: balanced") != NULL, "writes updated description=");
+
+    remove(mprop); remove(lck); rmdir(mdir);
 }
 
 static void test_instance_lock(void) {
@@ -140,6 +193,8 @@ int main(void) {
     test_cap_aware_node_assertion();
     test_baseline_validation();
     test_thermal_hysteresis();
+    test_thermal_zone_resolution();
+    test_set_description_self_heal();
     test_charger_presence();
     test_instance_lock();
 

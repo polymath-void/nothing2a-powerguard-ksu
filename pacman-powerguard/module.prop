@@ -1,6 +1,6 @@
 id=pacman-powerguard
 name=PowerGuard (Pacman MT6886)
-version=v3.0
-versionCode=300
+version=v3.1
+versionCode=310
 author=polymath
-description=PowerGuard v3.0 (MT6886): Pure battery savings — state-scoped CPU/GPU/cpuset/Doze/sleep profiles, thermal CPU/GPU throttling. Zero charging or fuel-gauge mutations. Factory battery configs untouched.
+description=PowerGuard v3.1 (MT6886): Pure battery savings — state-scoped CPU/GPU/cpuset/Doze/sleep profiles, runtime 3-zone thermal throttling (battery/soc_max/shell_max). Zero charging or fuel-gauge mutations.

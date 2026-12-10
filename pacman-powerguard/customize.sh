@@ -1,7 +1,7 @@
 #!/system/bin/sh
-# PowerGuard install script (v3.0)
+# PowerGuard install script (v3.1)
 
-ui_print "- PowerGuard v3.0 for Pacman (MT6886 / Dimensity 7200 Pro)"
+ui_print "- PowerGuard v3.1 for Pacman (MT6886 / Dimensity 7200 Pro)"
 ui_print "- Pure battery savings: state-scoped CPU/GPU/cpuset/Doze/sleep profiles"
 ui_print "- Native C daemon: zero Java VM spawns on wake/sleep; verified sysfs writes"
 ui_print "- Multi-zone thermal throttling for CPU/GPU; zero charging/fuel-gauge mutations"

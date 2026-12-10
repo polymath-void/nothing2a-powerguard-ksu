@@ -15,7 +15,8 @@
 #include <sys/system_properties.h>
 #include <errno.h>
 
-#define PG_VERSION   "v3.0"
+#define PG_VERSION   "v3.1"
+#define PG_VERCODE   "310"
 #define DEFAULT_MOD  "/data/adb/modules/pacman-powerguard"
 /* Persistent state lives OUTSIDE the module dir so KSU reinstall/update cannot wipe it (D-27). */
 #define PERSIST_DIR  "/data/adb/pacman-powerguard"
@@ -364,28 +365,73 @@ static int charger_present(void) {
                          st);
 }
 
-/* Thermal hysteresis as a pure function. Inputs: battery deci-C, SoC milli-C, previous
- * state. Unreadable sensors read as <=0 and are treated as "no measurement", never as 0 C
- * (the old inline logic silently disabled the guard when a node was missing). */
+#define THERMAL_ROOT "/sys/class/thermal"
+
+/*
+ * Resolve a thermal zone's `/temp` path by matching its `/type` node.
+ * MediaTek MT6886 zone IDs shift across kernel versions and reboots (on Android 17 / 6.18,
+ * thermal_zone0 is `battery` while `soc_max` is zone9 and `shell_max` is zone61).
+ */
+static int resolve_thermal_zone_in(const char *root, const char *want_type, char *out, size_t n) {
+    if (!root || !want_type || !out || n == 0) return 1;
+    DIR *d = opendir(root);
+    if (!d) return 1;
+    struct dirent *de;
+    char tpath[256], ztype[64];
+    int found = 0;
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, "thermal_zone", 12) != 0) continue;
+        snprintf(tpath, sizeof(tpath), "%s/%s/type", root, de->d_name);
+        if (safe_read(tpath, ztype, sizeof(ztype)) == 0 && strcmp(ztype, want_type) == 0) {
+            snprintf(out, n, "%s/%s/temp", root, de->d_name);
+            found = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return found ? 0 : 1;
+}
+
+static void thermal_resolve_soc(char *out, size_t n) {
+    if (resolve_thermal_zone_in(THERMAL_ROOT, "soc_max", out, n) == 0) return;
+    if (resolve_thermal_zone_in(THERMAL_ROOT, "soc-top1", out, n) == 0) return;
+    copy_str(out, n, THERMAL_ROOT "/thermal_zone0/temp");
+}
+
+static int thermal_resolve_shell(char *out, size_t n) {
+    static const char *const types[] = { "shell_max", "shell_back", "shell_front", "shell_frame" };
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        if (resolve_thermal_zone_in(THERMAL_ROOT, types[i], out, n) == 0) return 0;
+    }
+    out[0] = '\0';
+    return 1;
+}
+
+/* Thermal hysteresis as a pure function. Inputs: battery deci-C, SoC milli-C, shell milli-C,
+ * previous state. Unreadable sensors read as <=0 and are treated as "no measurement", never as
+ * 0 C (the old inline logic silently disabled the guard when a node was missing). */
 typedef struct {
     int throttled;       /* new state */
     int measured;        /* at least one zone produced a real reading */
     const char *event;   /* "trip" | "clear" | "degraded" | NULL */
 } ThermalResult;
 
-static ThermalResult thermal_decide(int batt_dc, int soc_mc, int throttled) {
-    ThermalResult r = { throttled, (batt_dc > 0 || soc_mc > 0), NULL };
+static ThermalResult thermal_decide_3(int batt_dc, int soc_mc, int shell_mc, int throttled) {
+    ThermalResult r = { throttled, (batt_dc > 0 || soc_mc > 0 || shell_mc > 0), NULL };
     if (!r.measured) {
         r.event = "degraded";        /* no opinion: keep state, never fake a clear */
         return r;
     }
     if (throttled) {
-        int batt_cool = (batt_dc <= 0) || (batt_dc <= 395);
-        int soc_cool  = (soc_mc  <= 0) || (soc_mc  <= 56000);
-        if (batt_cool && soc_cool) { r.throttled = 0; r.event = "clear"; }
+        int batt_cool  = (batt_dc  <= 0) || (batt_dc  <= 395);
+        int soc_cool   = (soc_mc   <= 0) || (soc_mc   <= 56000);
+        int shell_cool = (shell_mc <= 0) || (shell_mc <= 41500);
+        if (batt_cool && soc_cool && shell_cool) { r.throttled = 0; r.event = "clear"; }
         return r;
     }
-    if ((batt_dc > 0 && batt_dc >= 430) || (soc_mc > 0 && soc_mc >= 70000)) {
+    if ((batt_dc  > 0 && batt_dc  >= 430) ||
+        (soc_mc   > 0 && soc_mc   >= 70000) ||
+        (shell_mc > 0 && shell_mc >= 45000)) {
         r.throttled = 1;
         r.event = "trip";
     }
@@ -645,26 +691,64 @@ static void daemon_log(const char *msg) {
 static void set_description(const char *moddir, const char *desc) {
     static char last[320];
     if (strcmp(last, desc) == 0) return;
-    char path[256], tmp[272], line[512];
+
+    char lockpath[288], path[256], tmp[288], line[512];
+    snprintf(lockpath, sizeof(lockpath), "%s/.module_prop.lock", moddir);
+    int lockfd = open(lockpath, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (lockfd >= 0) flock(lockfd, LOCK_EX);
+
     snprintf(path, sizeof(path), "%s/module.prop", moddir);
-    snprintf(tmp, sizeof(tmp), "%s/module.prop.tmp", moddir);
+    snprintf(tmp, sizeof(tmp), "%s/module.prop.tmp.%d", moddir, (int)getpid());
     FILE *in = fopen(path, "r");
-    if (!in) return;
     FILE *out = fopen(tmp, "w");
-    if (!out) { fclose(in); return; }
-    int done = 0;
-    while (fgets(line, sizeof(line), in)) {
-        if (strncmp(line, "description=", 12) == 0) {
-            fprintf(out, "description=%s\n", desc);
-            done = 1;
-        } else {
-            fputs(line, out);
-        }
+    if (!out) {
+        if (in) fclose(in);
+        if (lockfd >= 0) close(lockfd);
+        return;
     }
-    if (!done) fprintf(out, "description=%s\n", desc);
-    fclose(in);
-    if (fclose(out) == 0 && rename(tmp, path) == 0) copy_str(last, sizeof(last), desc);
-    else unlink(tmp);
+
+    int has_id = 0, has_name = 0, has_ver = 0, has_code = 0, has_author = 0, done = 0;
+    char preserved[2048] = "";
+    size_t plen = 0;
+    if (in) {
+        while (fgets(line, sizeof(line), in)) {
+            if (strncmp(line, "id=", 3) == 0) has_id = 1;
+            else if (strncmp(line, "name=", 5) == 0) has_name = 1;
+            else if (strncmp(line, "version=", 8) == 0) has_ver = 1;
+            else if (strncmp(line, "versionCode=", 12) == 0) has_code = 1;
+            else if (strncmp(line, "author=", 7) == 0) has_author = 1;
+
+            if (strncmp(line, "description=", 12) == 0) {
+                continue;
+            }
+            size_t ll = strlen(line);
+            if (plen + ll + 1 < sizeof(preserved)) {
+                memcpy(preserved + plen, line, ll);
+                plen += ll;
+                preserved[plen] = '\0';
+            }
+        }
+        fclose(in);
+    }
+
+    /* Self-heal if concurrent writer/truncation ever stripped metadata headers. */
+    if (!has_id)     fputs("id=pacman-powerguard\n", out);
+    if (!has_name)   fputs("name=PowerGuard (Pacman MT6886)\n", out);
+    if (!has_ver)    fputs("version=" PG_VERSION "\n", out);
+    if (!has_code)   fputs("versionCode=" PG_VERCODE "\n", out);
+    if (!has_author) fputs("author=polymath\n", out);
+    if (plen > 0)    fputs(preserved, out);
+    fprintf(out, "description=%s\n", desc);
+    done = 1;
+
+    int flushed = done && (fflush(out) == 0);
+    if (flushed) fsync(fileno(out));
+    if (fclose(out) == 0 && flushed && rename(tmp, path) == 0) {
+        copy_str(last, sizeof(last), desc);
+    } else {
+        unlink(tmp);
+    }
+    if (lockfd >= 0) close(lockfd);
 }
 
 static void kv_get(const char *buf, const char *key, char *out, size_t n) {
@@ -757,8 +841,13 @@ static int cmd_action(int argc, char **argv, const char *moddir) {
     kv_get(rt, "eff", eff, sizeof(eff));
     if (!eff[0] || strcmp(mode, "auto") != 0) copy_str(eff, sizeof(eff), mode);
 
+    char soc_path[128], shell_path[128];
+    thermal_resolve_soc(soc_path, sizeof(soc_path));
+    thermal_resolve_shell(shell_path, sizeof(shell_path));
+
     int temp = read_int(PSY "/battery/temp", 0);
-    int soc = read_int("/sys/class/thermal/thermal_zone0/temp", 0);
+    int soc = read_int(soc_path, 0);
+    int shell = shell_path[0] ? read_int(shell_path, 0) : 0;
     int chg = charger_present();
     int cap = read_int(PSY "/battery/capacity", -1);
 
@@ -767,10 +856,12 @@ static int cmd_action(int argc, char **argv, const char *moddir) {
     printf("====================================================\n");
     printf(" Active Profile : %s (effective: %s)\n", mode, eff);
     printf(" Display State  : %s\n", is_screen_awake() ? "AWAKE (Interactive)" : "SLEEP / AOD");
-    printf(" Battery / Temp : %d%% | %d.%dC (Battery) | %d.%dC (SoC)\n",
-           cap, temp / 10, abs(temp % 10), soc / 1000, abs((soc % 1000) / 100));
+    printf(" Battery / Temp : %d%% | %d.%dC (Batt) | %d.%dC (SoC) | %d.%dC (Skin)\n",
+           cap, temp / 10, abs(temp % 10),
+           soc / 1000, abs((soc % 1000) / 100),
+           shell / 1000, abs((shell % 1000) / 100));
     printf(" Power Source   : %s\n", chg ? "PLUGGED IN (Charging)" : "DISCHARGING (Battery)");
-    printf(" Thermal Guard  : %s\n", (temp >= 430 || soc >= 70000) ? "THROTTLED" : "NORMAL (OK)");
+    printf(" Thermal Guard  : %s\n", (temp >= 430 || soc >= 70000 || shell >= 45000) ? "THROTTLED" : "NORMAL (OK)");
     printf("====================================================\n");
     printf(" Select Action:\n");
     printf("   [1] Advance Profile Cycle (auto -> batt -> bal -> perf)\n");
@@ -886,11 +977,17 @@ static int run_daemon(const char *moddir) {
 
     char last_eff[32] = "";
     char last_key[128] = "";
+    char soc_path[128] = "", shell_path[128] = "";
+    thermal_resolve_soc(soc_path, sizeof(soc_path));
+    thermal_resolve_shell(shell_path, sizeof(shell_path));
     int thermal_throttled = 0, applied_once = 0, thermal_degraded_logged = 0;
     int last_throttling = -1;           /* -1 = unknown (first pass) */
     unsigned int tick = 0;
 
-    daemon_log("pg_ctl " PG_VERSION " native C hybrid daemon started (zero-fork, zero-JVM mode)");
+    snprintf(logmsg, sizeof(logmsg),
+             "pg_ctl " PG_VERSION " native C hybrid daemon started (soc=%s shell=%s)",
+             soc_path, shell_path[0] ? shell_path : "none");
+    daemon_log(logmsg);
 
     while (!g_stop) {
         int awake = is_screen_awake();
@@ -921,27 +1018,29 @@ static int run_daemon(const char *moddir) {
         }
         int is_auto = (strcmp(mode, "auto") == 0);
 
-        int temp = read_int(PSY "/battery/temp", 0);
-        int chg  = charger_present();
-        int soc  = read_int("/sys/class/thermal/thermal_zone0/temp", 0);
-        int cap  = read_int(PSY "/battery/capacity", -1);
+        int temp  = read_int(PSY "/battery/temp", 0);
+        int chg   = charger_present();
+        int soc   = read_int(soc_path, 0);
+        int shell = shell_path[0] ? read_int(shell_path, 0) : 0;
+        int cap   = read_int(PSY "/battery/capacity", -1);
 
-        /* Multi-Zone Thermal Hysteresis:
-         * Battery: Trip >= 43.0C (430 deci-C), Clear <= 39.5C (395 deci-C)
-         * SoC Die: Trip >= 70.0C (70000 milli-C), Clear <= 56.0C (56000 milli-C)
+        /* Multi-Zone Thermal Hysteresis (resolved dynamically by zone type):
+         * Battery:   Trip >= 43.0C (430 deci-C),    Clear <= 39.5C (395 deci-C)
+         * SoC Die:   Trip >= 70.0C (70000 milli-C), Clear <= 56.0C (56000 milli-C)
+         * Skin:      Trip >= 45.0C (45000 milli-C), Clear <= 41.5C (41500 milli-C)
          */
-        ThermalResult tr = thermal_decide(temp, soc, thermal_throttled);
+        ThermalResult tr = thermal_decide_3(temp, soc, shell, thermal_throttled);
         thermal_throttled = tr.throttled;
         if (tr.event && strcmp(tr.event, "degraded") == 0) {
             if (!thermal_degraded_logged) {
                 thermal_degraded_logged = 1;
-                snprintf(logmsg, sizeof(logmsg), "thermal: sensors unreadable (batt=%d soc=%d) — guard held", temp, soc);
+                snprintf(logmsg, sizeof(logmsg), "thermal: sensors unreadable (batt=%d soc=%d shell=%d) — guard held", temp, soc, shell);
                 daemon_log(logmsg);
             }
         } else if (tr.event) {
             thermal_degraded_logged = 0;
-            snprintf(logmsg, sizeof(logmsg), "thermal: %s (batt=%d soc=%d chg=%d)",
-                     strcmp(tr.event, "trip") == 0 ? "tripped" : "cleared", temp, soc, chg);
+            snprintf(logmsg, sizeof(logmsg), "thermal: %s (batt=%d soc=%d shell=%d chg=%d)",
+                     strcmp(tr.event, "trip") == 0 ? "tripped" : "cleared", temp, soc, shell, chg);
             daemon_log(logmsg);
         }
 
@@ -1038,8 +1137,13 @@ static int cmd_status(const char *moddir) {
     kv_get(rt, "eff", eff, sizeof(eff));
     if (!eff[0] || strcmp(mode, "auto") != 0) copy_str(eff, sizeof(eff), mode);
 
+    char soc_path[128], shell_path[128];
+    thermal_resolve_soc(soc_path, sizeof(soc_path));
+    thermal_resolve_shell(shell_path, sizeof(shell_path));
+
     int temp = read_int(PSY "/battery/temp", 0);
-    int soc = read_int("/sys/class/thermal/thermal_zone0/temp", 0);
+    int soc = read_int(soc_path, 0);
+    int shell = shell_path[0] ? read_int(shell_path, 0) : 0;
     int cap = read_int(PSY "/battery/capacity", -1);
     int chg = charger_present();
 
@@ -1049,8 +1153,10 @@ static int cmd_status(const char *moddir) {
     printf("control=%s\n", profile_throttling(eff)
            ? "throttling (owns sugov+cpuset: they hold in this state)"
            : "caps-only (sugov+cpuset owned by vendor perf HAL / system_server)");
-    printf("battery=%d%% temp=%d.%dC soc=%d.%dC charger=%d\n",
-           cap, temp / 10, abs(temp % 10), soc / 1000, abs((soc % 1000) / 100), chg);
+    printf("battery=%d%% temp=%d.%dC soc=%d.%dC shell=%d.%dC charger=%d\n",
+           cap, temp / 10, abs(temp % 10),
+           soc / 1000, abs((soc % 1000) / 100),
+           shell / 1000, abs((shell % 1000) / 100), chg);
     print_baseline_state();
     print_doze_state();
     printf("\n");
@@ -1157,19 +1263,21 @@ int main(int argc, char **argv) {
         pid_t pid = (pid_t)atoi(argv[2]);
         return pin_pid(pid, argv[3]);
     } else if (strcmp(cmd, "poll_status") == 0) {
-        char temp[32] = "0", chg[32] = "0", soc[32] = "0";
+        char temp[32] = "0", chg[32] = "0", soc[32] = "0", soc_path[128];
+        thermal_resolve_soc(soc_path, sizeof(soc_path));
         safe_read(PSY "/battery/temp", temp, sizeof(temp));
         safe_read(PSY "/usb/online", chg, sizeof(chg));
-        safe_read("/sys/class/thermal/thermal_zone0/temp", soc, sizeof(soc));
+        safe_read(soc_path, soc, sizeof(soc));
         const char *disp = is_screen_awake() ? "On" : "Off";
         printf("TEMP=%s CHG=%s SOC=%s DISP=%s\n", temp, chg, soc, disp);
         return 0;
     } else if (strcmp(cmd, "metrics") == 0) {
         char temp[32] = "0", chg[32] = "0", soc[32] = "0", batt[32] = "0", gpu[32] = "0";
-        char cpu0[32] = "0", cpu6[32] = "0";
+        char cpu0[32] = "0", cpu6[32] = "0", soc_path[128];
+        thermal_resolve_soc(soc_path, sizeof(soc_path));
         safe_read(PSY "/battery/temp", temp, sizeof(temp));
         safe_read(PSY "/usb/online", chg, sizeof(chg));
-        safe_read("/sys/class/thermal/thermal_zone0/temp", soc, sizeof(soc));
+        safe_read(soc_path, soc, sizeof(soc));
         safe_read(PSY "/battery/capacity", batt, sizeof(batt));
         safe_read(GPU_UB, gpu, sizeof(gpu));
         safe_read(CPUF "/policy0/scaling_cur_freq", cpu0, sizeof(cpu0));
