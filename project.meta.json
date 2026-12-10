@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "name": "ksu-perfbatt",
   "slug": "ksu-perfbatt",
-  "description": "KernelSU module: PowerGuard v3.1 — native C power daemon for Nothing Phone 2a (MT6886) with state-scoped CPU/GPU/cpuset/Doze profiles and runtime 3-zone thermal guard",
+  "description": "KernelSU module: PowerGuard v3.2 — native C power daemon for Nothing Phone 2a (MT6886) with state-scoped CPU/GPU/cpuset/Doze profiles, runtime 3-zone thermal guard, and raw-mode TUI",
   "category": "project",
   "stack": [
     "kernelsu",

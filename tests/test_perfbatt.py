@@ -93,6 +93,55 @@ class TestPowerGuardNativeEngine(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, f"pin failed: {proc.stderr}")
 
+    def test_pg_ctl_action_tui_piped_and_pty_input(self):
+        # Piped input: '0' exits cleanly without modifying profile
+        proc = subprocess.run(
+            [BIN_PG_CTL, "action"],
+            input="0\n",
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("PowerGuard v3.2", proc.stdout)
+        self.assertIn("Exiting without changes.", proc.stdout)
+
+        # Real PTY single-keypress input (no Enter) verifies raw termios mode
+        import pty, select, time
+        master, slave = pty.openpty()
+        p = subprocess.Popen(
+            [BIN_PG_CTL, "action"],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            close_fds=True,
+        )
+        os.close(slave)
+        try:
+            out = b""
+            deadline = time.time() + 3.0
+            while time.time() < deadline and b"Press [1-7, 0/q]" not in out:
+                r, _, _ = select.select([master], [], [], 0.2)
+                if r:
+                    out += os.read(master, 4096)
+            self.assertIn(b"Press [1-7, 0/q]", out)
+            os.write(master, b"q")  # Single keypress without newline
+            rc = p.wait(timeout=3)
+            while select.select([master], [], [], 0.1)[0]:
+                try:
+                    chunk = os.read(master, 4096)
+                    if not chunk:
+                        break
+                    out += chunk
+                except OSError:
+                    break
+            self.assertEqual(rc, 0)
+            self.assertIn(b"Exiting without changes.", out)
+        finally:
+            os.close(master)
+            if p.poll() is None:
+                p.kill()
+
 
 class TestKernelSUModuleScriptsAndInvariants(unittest.TestCase):
     """Verifies shell syntax and architectural anti-hallucination rules from RULES.md & DEFECTS.md."""

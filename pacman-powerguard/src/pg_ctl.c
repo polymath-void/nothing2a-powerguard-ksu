@@ -13,10 +13,11 @@
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <sys/system_properties.h>
+#include <termios.h>
 #include <errno.h>
 
-#define PG_VERSION   "v3.1"
-#define PG_VERCODE   "310"
+#define PG_VERSION   "v3.2"
+#define PG_VERCODE   "320"
 #define DEFAULT_MOD  "/data/adb/modules/pacman-powerguard"
 /* Persistent state lives OUTSIDE the module dir so KSU reinstall/update cannot wipe it (D-27). */
 #define PERSIST_DIR  "/data/adb/pacman-powerguard"
@@ -812,14 +813,36 @@ static int cycle_profile(void) {
 /* Forward declarations */
 static int cmd_status(const char *moddir);
 
+/* Map a single interactive/piped key into an action; returns 0 on exit/handled, 1 on unknown. */
+static int dispatch_menu_key(char ch, const char *eff) {
+    switch (ch) {
+        case '1': return apply_named_profile("auto");
+        case '2': return apply_named_profile("battery");
+        case '3': return apply_named_profile("balanced");
+        case '4': return apply_named_profile("performance");
+        case '5': return cycle_profile();
+        case '6': return drift_report(eff);
+        case '7': return cmd_status(DEFAULT_MOD);
+        case '0':
+        case 'q':
+        case 'Q':
+            printf("Exiting without changes.\n");
+            return 0;
+        default:
+            return 1;
+    }
+}
+
 /*
  * KernelSU Action Trigger Cockpit:
- * - Direct CLI argument dispatch (cycle, drift, status, <profile>).
- * - Interactive menu with 3.5s STDIN poll timeout for KSU Action button taps.
- * - Zero hanging in non-interactive shells.
+ * - Direct CLI argument dispatch (cycle, drift, status, auto|battery|balanced|performance).
+ * - Interactive TTY mode: switches termios out of canonical ICANON mode so a single keypress
+ *   (1-7, q) responds immediately without pressing Enter, with a 20s timeout.
+ * - Piped STDIN mode (e.g. `echo 1 | pg_ctl action`): reads key cleanly.
+ * - Non-interactive EOF (/dev/null from KernelSU Manager Action button): auto-cycles profile.
  */
 static int cmd_action(int argc, char **argv, const char *moddir) {
-    if (argc >= 3) {
+    if (argc >= 3 && argv[2][0] != '/') {
         const char *sub = argv[2];
         if (strcmp(sub, "cycle") == 0) return cycle_profile();
         if (strcmp(sub, "drift") == 0) {
@@ -831,6 +854,11 @@ static int cmd_action(int argc, char **argv, const char *moddir) {
         if (strcmp(sub, "auto") == 0 || strcmp(sub, "battery") == 0 ||
             strcmp(sub, "balanced") == 0 || strcmp(sub, "performance") == 0) {
             return apply_named_profile(sub);
+        }
+        if (strlen(sub) == 1 && sub[0] >= '0' && sub[0] <= '7') {
+            char mode[32] = "auto";
+            safe_read(PROFILE_FILE, mode, sizeof(mode));
+            return dispatch_menu_key(sub[0], mode);
         }
     }
 
@@ -852,7 +880,7 @@ static int cmd_action(int argc, char **argv, const char *moddir) {
     int cap = read_int(PSY "/battery/capacity", -1);
 
     printf("====================================================\n");
-    printf("        PowerGuard %s — Kernel Action Trigger        \n", PG_VERSION);
+    printf("        PowerGuard %s — Kernel Action Cockpit       \n", PG_VERSION);
     printf("====================================================\n");
     printf(" Active Profile : %s (effective: %s)\n", mode, eff);
     printf(" Display State  : %s\n", is_screen_awake() ? "AWAKE (Interactive)" : "SLEEP / AOD");
@@ -863,35 +891,95 @@ static int cmd_action(int argc, char **argv, const char *moddir) {
     printf(" Power Source   : %s\n", chg ? "PLUGGED IN (Charging)" : "DISCHARGING (Battery)");
     printf(" Thermal Guard  : %s\n", (temp >= 430 || soc >= 70000 || shell >= 45000) ? "THROTTLED" : "NORMAL (OK)");
     printf("====================================================\n");
-    printf(" Select Action:\n");
-    printf("   [1] Advance Profile Cycle (auto -> batt -> bal -> perf)\n");
-    printf("   [2] Hardware Drift Audit (Live Kernel Sysfs vs Target)\n");
-    printf("   [3] Exit / Status Only\n");
+    printf(" Select Action (single keypress, no Enter needed):\n");
+    printf("   [1] Auto         (sleep/balanced/performance)\n");
+    printf("   [2] Battery      (power-saving caps)\n");
+    printf("   [3] Balanced     (stock interactive caps)\n");
+    printf("   [4] Performance  (max headroom)\n");
+    printf("   [5] Cycle Profile\n");
+    printf("   [6] Hardware Drift Audit\n");
+    printf("   [7] Full Live Status\n");
+    printf("   [0/q] Exit without changes\n");
     printf("----------------------------------------------------\n");
-    printf(" Auto-advancing profile in 3.5s... Enter [1-3]: ");
-    fflush(stdout);
 
-    struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
-    int poll_ret = poll(&pfd, 1, 3500);
-
-    if (poll_ret > 0 && (pfd.revents & POLLIN)) {
-        char ch = 0;
-        if (read(STDIN_FILENO, &ch, 1) > 0) {
-            printf("%c\n", ch);
-            switch (ch) {
-                case '1': return cycle_profile();
-                case '2': return drift_report(eff);
-                case '3': printf("Exiting without changes.\n"); return 0;
-                default:
-                    printf("Unknown selection '%c'. Advancing profile.\n", ch);
-                    return cycle_profile();
+    int is_tty = isatty(STDIN_FILENO);
+    if (!is_tty) {
+        /* Support piped input (`echo 2 | pg_ctl action`), while treating immediate EOF
+         * (`/dev/null` from KernelSU Manager Action button) as non-interactive cycle. */
+        struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
+        if (poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN)) {
+            char ch = 0;
+            while (read(STDIN_FILENO, &ch, 1) > 0) {
+                if (ch == '\n' || ch == '\r' || ch == ' ' || ch == '\t') continue;
+                printf("Selection: %c\n", ch);
+                if (ch == '7') return cmd_status(moddir);
+                if (dispatch_menu_key(ch, eff) == 0) return 0;
+                printf("Unknown selection '%c'. Exiting without changes.\n", ch);
+                return 1;
             }
         }
+        printf("[Non-interactive KSU Action] Advancing profile cycle...\n");
+        return cycle_profile();
     }
 
-    /* Timeout expired or non-interactive KSU tap */
-    printf("\n[Auto-Action] Timeout or non-interactive tap -> Advancing profile cycle.\n");
-    return cycle_profile();
+    struct termios old_tio, raw_tio;
+    int have_tio = (tcgetattr(STDIN_FILENO, &old_tio) == 0);
+    if (have_tio) {
+        raw_tio = old_tio;
+        raw_tio.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+        raw_tio.c_cc[VMIN] = 1;
+        raw_tio.c_cc[VTIME] = 0;
+        tcsetattr(STDIN_FILENO, TCSANOW, &raw_tio);
+    }
+
+    printf(" Press [1-7, 0/q] (timeout 20s -> exit): ");
+    fflush(stdout);
+
+    int rc = 0;
+    for (;;) {
+        struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 20000);
+        if (pr <= 0) {
+            printf("\n[Timeout] No key pressed — keeping profile '%s'.\n", mode);
+            rc = 0;
+            break;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            rc = 0;
+            break;
+        }
+        char ch = 0;
+        ssize_t n = read(STDIN_FILENO, &ch, 1);
+        if (n <= 0) {
+            rc = 0;
+            break;
+        }
+        if (ch == '\x1b') {
+            /* Drain ANSI arrow/escape tail bytes so they don't trigger another choice. */
+            struct pollfd ep = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
+            char dump[8];
+            while (poll(&ep, 1, 20) > 0 && (ep.revents & POLLIN)) {
+                if (read(STDIN_FILENO, dump, sizeof(dump)) <= 0) break;
+            }
+            continue;
+        }
+        if (ch == '\n' || ch == '\r' || ch == ' ' || ch == '\t') continue;
+        printf("%c\n", ch);
+        if (ch == '7') {
+            if (have_tio) { tcsetattr(STDIN_FILENO, TCSANOW, &old_tio); have_tio = 0; }
+            rc = cmd_status(moddir);
+            break;
+        }
+        if (dispatch_menu_key(ch, eff) == 0) {
+            rc = 0;
+            break;
+        }
+        printf(" Invalid key '%c'. Press [1-7, 0/q]: ", ch);
+        fflush(stdout);
+    }
+
+    if (have_tio) tcsetattr(STDIN_FILENO, TCSANOW, &old_tio);
+    return rc;
 }
 
 /* Boot identity + "already applied" marker: closes the baseline capture window (D-32). */
@@ -1198,7 +1286,7 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
 
     if (strcmp(cmd, "action") == 0) {
-        const char *moddir = (argc >= 4) ? argv[argc - 1] : DEFAULT_MOD;
+        const char *moddir = (argc >= 3 && argv[argc - 1][0] == '/') ? argv[argc - 1] : DEFAULT_MOD;
         return cmd_action(argc, argv, moddir);
     } else if (strcmp(cmd, "status") == 0) {
         return cmd_status((argc >= 3) ? argv[2] : DEFAULT_MOD);

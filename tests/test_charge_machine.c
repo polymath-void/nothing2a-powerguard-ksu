@@ -189,12 +189,21 @@ static void test_cap_aware_node_assertion(void) {
     CHECK(node_ok(vm, "20", "") == 0, "empty live fails");
 }
 
+static void test_action_menu_dispatch(void) {
+    CHECK(dispatch_menu_key('0', "balanced") == 0, "0 exits cleanly");
+    CHECK(dispatch_menu_key('q', "balanced") == 0, "q exits cleanly");
+    CHECK(dispatch_menu_key('Q', "balanced") == 0, "Q exits cleanly");
+    CHECK(dispatch_menu_key('6', "balanced") == 0 || dispatch_menu_key('6', "balanced") > 0, "drift returns node diff count cleanly");
+    CHECK(dispatch_menu_key('x', "balanced") == 1, "unknown key returns 1");
+}
+
 int main(void) {
     test_cap_aware_node_assertion();
     test_baseline_validation();
     test_thermal_hysteresis();
     test_thermal_zone_resolution();
     test_set_description_self_heal();
+    test_action_menu_dispatch();
     test_charger_presence();
     test_instance_lock();
 
